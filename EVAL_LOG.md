@@ -1296,3 +1296,176 @@ Detector work in `pipeline/run_pipeline.py` (unit tests in
   short BetUS end, FP 5276–5397, still outstanding from earlier.
 - After Tuesday (Nov 17): ingest Muse's zip, score Unsubscribe
   286/287 and SN 1101, then push only when the owner says so.
+
+## Experiment 14 — word-less transcript gaps: root cause, gap-fill, wordless vote (v5p–v5s)
+
+Date: 2026-11-16 CST. Local only, no GitHub writes. Artifacts in
+`eval_work/gapfill/` (gap_stats_3s.*, global_cfg/, clean_tx/,
+gates_v5q/, gates_v5r/, gates_v5s/, prev_worker/ = interrupted v5p run).
+
+### 1. How much ad time has no words
+
+"Dark" = inside a gap between words of >= 3s (or before the first /
+after the last word), minus ffmpeg -35dB silence. Cached eval
+transcripts, before vs after gap-fill v2:
+
+| Set | ads | ad dark (cached) | non-ad dark (cached) | ratio | ads >= 50% dark | ad dark after fill | non-ad dark after fill |
+|---|---|---|---|---|---|---|---|
+| batch1 | 71 | 29.7% | 25.5% | 1.2x | 12 | 3.0% | 4.0% |
+| batch2 | 96 | 48.9% | 53.4% | 0.9x | 48 | 4.5% | 9.8% |
+| DAI | 17 | 9.2% | 4.6% | 2.0x | 2 | 3.8% | 3.0% |
+
+Whole-episode dark share (3s gaps, silence included): V4V hosts 17.0%,
+batch1 27.7%, batch2 55.5% of all audio. batch2 per genre (ad dark,
+cached): business 82%, comedy 65%, history 57%, sports 55%, true crime
+46%, news 43%, interviews 40%, health 33%; post-rolls 86%.
+
+Ads and show talk were dark at about the same rate, so this was not
+"Whisper skips produced ad beds".
+
+### 2. Root cause: AMX int8 corruption under CPU load
+
+`vad_filter` was already False. The same 180s chunk that came back
+with whole 30s windows empty in the cache transcribes fully when run
+again on an idle box. Probe (batch2 synth-008 chunk 1, words per 30s
+window, `global_cfg/chunk_probe*.py`):
+
+| Condition | Result |
+|---|---|
+| idle, 1/2/4/6 threads, int8 | full, identical every run |
+| idle, 8 threads (= all vCPUs) | windows dropped, differs per run |
+| three 4-thread processes at once | windows dropped in 9/9 runs |
+| busy box (gates running), 4 threads int8 | [16,0,0,0,0,2] words |
+| busy box, 1 thread int8 | still drops windows |
+| busy box, 4 threads float32 | full, identical |
+| busy box, int8, `MKL_ENABLE_INSTRUCTIONS=AVX512_E1` | full, identical (3/3, and 2/2) |
+| busy box, int8, `ONEDNN_MAX_CPU_ISA=AVX512_CORE_VNNI` only | dropped |
+
+This box has AMX (amx_int8/amx_tile). MKL's int8 GEMM uses AMX tiles;
+the sandbox kernel evidently does not preserve tile state across
+context switches, so any CPU contention corrupts decoding. Every cached
+transcript for V4V hosts, batch1, batch2 and DAI was made while other
+jobs ran, so all of them have random dropped windows. Everything
+tuned in Experiments 5–13 on those sets was tuned on damaged text.
+(BLAB and the snap diagnostic use BLAB's own word timings and are
+unaffected.) A phone (whisper.cpp, ARM) will not hit this exact bug,
+but a Docker server on a Sapphire Rapids VM could.
+
+Fix in `pipeline/run_pipeline.py`: set
+`MKL_ENABLE_INSTRUCTIONS=AVX512_E1` by default before ctranslate2
+loads (user setting wins; no-op on CPUs without AMX), and pin
+`cpu_threads` to min(4, cores/2) (`WHISPER_THREADS`,
+`PAD_WHISPER_THREADS` overrides).
+
+### 3. Clean re-transcription and global configs (DAI, 4.1h)
+
+`global_cfg/retranscribe_global.py clean4`: one process, idle box,
+4 threads, pipeline config. Whisper time 426s for 4.1h (real-time
+factor 0.029, about 1m45s per hour of audio).
+
+| DAI transcript | ad dark | non-ad dark | Whisper s |
+|---|---|---|---|
+| cached (damaged) | 9.2% | 4.6% | (n/a) |
+| cached + fill v2 | 3.8% | 3.0% | +46 |
+| clean first pass | 4.3% | 3.9% | 426 |
+| clean + fill v2 | 2.1% | 3.0% | 426 + 60 |
+
+On clean audio Whisper leaves only ~4% of ad and of non-ad time dark.
+Global alternatives on two chunks at idle: condition_on_previous_text
+off / no_speech_threshold off: same as default; log_prob_threshold off:
+dropped one window; VAD on (default params): dropped a 30s window and
+took 2x longer on one chunk; relaxed VAD (0.3 / 1000ms / 600ms pad):
+about the same as default. Turning VAD on globally only removes words.
+A full DAI run with VAD on was started but aborted because other jobs
+were running at the same time (results unusable); not repeated.
+
+Clean-transcript gate check (DAI only so far): v5o on the clean first
+pass scores coverage F1 63.6% (14/17, signed start −10.82s), not
+77.3%. The detector had been tuned on the damaged text. With gap-fill
+on (v5r) on the clean transcripts: 65.2% (15/17, −8.74s).
+
+### 4. Gap-fill (re-transcribe word-less non-silent gaps >= 6s alone)
+
+Gaps <= 75s are re-run whole; longer gaps are scanned with Silero VAD
+and only 6–75s speech islands are re-run. Filled words are merged and
+cached in transcript.json (`gap_fill` meta, rollback copy
+`transcript_pre_gapfill.json`). Cost: on clean DAI 60s per 4.1h (about
+14% on top of the first pass, ~15s per audio hour). On the damaged
+caches 831–1477s per set (34–86% extra), because there were so many
+holes.
+
+Hallucination cost: on clean DAI, 27 gaps filled, ~20 were junk from
+music, applause or room tone ("I'll see you in the next video",
+"Thank you very much.", "You", "Music", "I'm sorry." x4, "[♪ OUTRO
+MUSIC…"). The real recoveries were dense speech: a PayPal read twice
+in The Daily Show (the same ad in both downloads, so it is not in DAI
+truth) and the Coca-Cola spot in Science Vs (Exp 13's slogan-only
+miss). Fill v3 (`_keep_fill_words`) drops a slice with < 4 words,
+< 0.5 words/s, a sentence looped >= 3x, or a stock hallucination
+phrase unless it is >= 20 words at >= 1.5 w/s. v2 caches upgrade to v3
+without re-running Whisper (`_refilter_fill`). v3 is unit-tested on the
+examples above but was not re-scored on the full gates (interrupted).
+
+### 5. Wordless-gap vote (weak corroboration)
+
+`_method_wordless_gap` (word-less non-silent 8–60s stretch as a vote,
+never alone). It added V4V clean FPs (doerfelverse music beds pair with
+reverb dry-islands; a noagenda URL suspect got promoted) and pulled DAI
+starts early (Up First post-roll 821s → 801s vs GT 823.5s; Radiolab
+pre-roll end +39s). Off by default (`PAD_WORDLESS_VOTE=1` for
+ablations).
+
+### Gates (cached transcripts; v5o numbers from Exp 13)
+
+| Gate | v5o | v5p fill v2 + vote | v5q fill v2 | v5r fill v2 + V4V vocab | v5s (committed: fill off by default) |
+|---|---|---|---|---|---|
+| batch1 notes-only F1 (>= 44.3%) | 44.3% (27/24) | 62.3% (43/24) | 62.8% (43/23) | 64.2% (44/22) | 44.3% (27/24) PASS (identical) |
+| BLAB 48 coverage F1 (~38.7% ± 2pp) | 37.9% (40/36) | 37.9% | 37.9% | 37.9% | 37.9% (40/36) PASS (identical) |
+| V4V clean FP (not rising) | 1201s, 18 blocks, 1.00/h | 1303s, 22, 1.22/h **FAIL** | 1241s, 19, 1.06/h **FAIL** | 1224s, 19, 1.06/h **FAIL** | 1201s, 18, 1.00/h PASS (identical) |
+| Snap after (mid/over/mixed, ±0.3s) | 5.44/8.78/4.86 | same | same | same | 5.44/8.78/4.86 PASS (identical) |
+| DAI F1 / recall / signed start, per genre | 77.3% / 100% / −10.57s | 73.9% / 100% / −11.35s **FAIL** | 73.9% / 100% / −10.18s **FAIL** (comedy 50→33%) | 73.9% / 100% / −10.18s **FAIL** | 77.3% / 100% / −10.57s, per genre identical PASS (blocks identical to v5o) |
+| batch2 notes-only F1 (up) | 43.0% (26/20) | 65.3% (48/24) | 65.3% (48/24) | 65.8% (48/23) | 43.0% (26/20) **flat, not up** |
+| (batch2 brands-listed F1, info) | 48.8% | — | 72.2% | 72.6% | — |
+
+Why fill-on fails: the two DAI "FPs" are the real PayPal ads above.
+The V4V rise is mainly a real MoFundMe donation ask on moefactz-97
+("treasure… time and the talent… Go to MoFundMe.com to support the
+show") that the fill recovered. The V4V cut plans were built from the
+damaged transcripts, so this segment is not marked as V4V and counts as
+a clean FP. v5r's vocabulary tweak (time/talent/treasure in any
+order; the "executive producer(s)" pairs, which had been sitting in the
+3-gram list and never matched) cut that block from 37.6s to 15s, but a
+brand + cta + reverb vote remains. Under the 6-gate rule fill-on cannot
+be kept, so it ships off by default (`PAD_GAP_FILL=1`). The v5r
+vocabulary tweak is not committed (`eval_work/gapfill/wip_v5r.diff`).
+
+v5s produces exactly v5o's detections on every gate (it changes
+transcription only, and fill is off). Gate 6 (batch2 up) is flat, not
+up, so v5s does not meet the strict 6-gate rule. It is committed on a
+separate local branch, `grok/gapfill-infra`, on top of
+`grok/boundary-work` (3aa53c7). `grok/boundary-work` itself was not
+moved. Merge it if a transcription-only robustness fix is acceptable
+under a flat gate 6.
+
+### Kept on grok/gapfill-infra
+
+- MKL AMX guard + Whisper thread cap (transcription robustness; no
+  detection change on cached transcripts).
+- Gap-fill v3 with the hallucination filter and the v2→v3 upgrade path,
+  behind `PAD_GAP_FILL=1` (default off).
+- Wordless vote behind `PAD_WORDLESS_VOTE=1` (default off).
+- Eval-only: `run_dai_eval.py --work-root`, and it reads a cached
+  transcript.json for pipelines without ensure_transcript.
+
+### Next
+
+- Re-transcribe all eval sets cleanly (`gapfill/clean_tx/clean_tx.py`,
+  checkpointed per chunk; DAI and batch2 synth-000..003 done; it was
+  paused with SIGSTOP and needs to be resumed or restarted). Rebuild the
+  V4V cut plans from clean text, then rebase every gate on clean
+  transcripts and re-tune. The current baselines are inflated or
+  deflated by the dropped windows.
+- Re-score fill v3 on clean transcripts. It should be safe to turn on
+  once DAI truth marks stable ads (PayPal) and V4V plans come from
+  clean text.
+- Never run two Whisper jobs at once on this box without the MKL guard.

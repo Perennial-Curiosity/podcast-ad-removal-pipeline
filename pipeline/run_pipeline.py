@@ -38,6 +38,16 @@ from datetime import date, datetime, timezone
 import subprocess
 import sys
 import time
+
+# Experiment 14: on Intel CPUs with AMX (Sapphire Rapids and newer),
+# MKL's int8 GEMM uses AMX tiles. On hosts whose kernel/hypervisor does
+# not preserve AMX tile state across context switches, CTranslate2 int8
+# output is silently corrupted whenever the CPU is busy: Whisper drops
+# whole 30s windows (ads and show talk alike) and runs are not
+# repeatable. Capping MKL at AVX-512 VNNI fixes it at no measurable cost
+# and is a no-op on CPUs without AMX. Must be set before ctranslate2
+# loads MKL; an explicit user setting wins.
+os.environ.setdefault("MKL_ENABLE_INSTRUCTIONS", "AVX512_E1")
 import urllib.request
 from html import unescape
 
@@ -85,6 +95,48 @@ SLOT_FLOOR_DENSITY_MIN = 0.5  # standalone slot density below this: drop (not an
 # from the current one invalidates a cached chunk transcript. Missing
 # config = legacy cache (all pre-2026-11-11 caches are base/en/beam5).
 TRANSCRIBE_CONFIG = {"model": "base", "language": "en", "beam_size": 5}
+# Safety net: re-transcribe wordless non-silent gaps (>= 6s) in
+# isolation and merge the words. Whisper sometimes returns nothing for
+# a whole 30s window mid-chunk (on this eval box mostly the AMX int8
+# corruption above; on a clean run ~4% of ad and non-ad time is still
+# dark). The same audio transcribes fine on its own. vad_filter is
+# already False. Not part of TRANSCRIBE_CONFIG, so cached chunks stay
+# valid; the fill result is cached in transcript.json (gap_fill.version).
+GAP_FILL_VERSION = 3
+# Off by default (Experiment 14): on the cached eval transcripts it
+# lifts spliced F1 by ~20pp but fails the DAI and V4V gates, partly
+# because those ground truths were built from the same broken
+# transcripts. PAD_GAP_FILL=1 turns it on.
+GAP_FILL_ENABLED = os.environ.get("PAD_GAP_FILL") == "1"
+# v3: drop fill slices that look like Whisper's music/applause
+# hallucinations ("I'll see you in the next video", "Thank you very
+# much.", "Music", a sentence looped 4x). On clean DAI transcripts ~20
+# of 27 filled gaps were such junk; the real recoveries (a PayPal read,
+# a Coca-Cola spot) are dense speech.
+GAP_FILL_MIN_WORDS = 4
+GAP_FILL_MIN_WPS = 0.5
+GAP_FILL_DENSE_WPS = 1.5
+GAP_FILL_DENSE_WORDS = 20
+_FILL_HALLUCINATION_RE = re.compile(
+    r"see you (?:guys )?(?:in|on) the next (?:video|one|episode)|"
+    r"thanks? (?:you )?(?:so much )?for watching|subscribe|"
+    r"[\[\]♪]|\bmusic\b|\bapplause\b|\bcheering\b|\blaughter\b",
+    re.I)
+GAP_FILL_MIN_S = 6.0
+GAP_FILL_MAX_DIRECT_S = 75.0
+GAP_FILL_MAX_SLICE_S = 75.0
+GAP_FILL_MIN_NONSILENT_S = 4.0
+GAP_FILL_SILENCE_DB = -35.0
+WORDLESS_VOTE_MIN_S = 8.0
+WORDLESS_VOTE_MAX_S = 60.0
+# Experiment 14: the wordless-gap vote added V4V clean FPs (music beds
+# pair with reverb dry-islands) and pulled DAI starts early. Off by
+# default; PAD_WORDLESS_VOTE=1 re-enables it for ablations only.
+WORDLESS_VOTE = os.environ.get("PAD_WORDLESS_VOTE") == "1"
+# Whisper threads: faster-whisper's own default is 4; never use every
+# core (8 threads on 8 vCPUs was slower and, with AMX on, corrupted).
+WHISPER_THREADS = int(os.environ.get("PAD_WHISPER_THREADS") or
+                      max(1, min(4, (os.cpu_count() or 4) // 2)))
 
 # Popular podcast sponsors not in the episode description.
 # Used ONLY by the cluster finder (4+ mentions in 1 min) as a safety net
@@ -858,14 +910,16 @@ def load_model():
     local_only = os.environ.get("WHISPER_LOCAL_ONLY") == "1"
     try:
         return WhisperModel("base", device="cpu", compute_type="int8",
-                            local_files_only=True)
+                            local_files_only=True,
+                            cpu_threads=WHISPER_THREADS)
     except Exception:
         if local_only:
             raise
         log("whisper 'base' model not cached; downloading")
         saved = os.environ.pop("HF_HUB_OFFLINE", None)
         try:
-            return WhisperModel("base", device="cpu", compute_type="int8")
+            return WhisperModel("base", device="cpu", compute_type="int8",
+                                cpu_threads=WHISPER_THREADS)
         finally:
             if saved is not None:
                 os.environ["HF_HUB_OFFLINE"] = saved
@@ -923,10 +977,362 @@ def transcribe_chunked(mp3_path, work_dir):
         os.remove(chunk_wav)
         words.extend(cwords)
         log(f"transcribed chunk {i + 1}/{n_chunks}")
+    fill_meta = None
+    if GAP_FILL_ENABLED:
+        words, fill_meta = fill_wordless_gaps(mp3_path, words, duration,
+                                              work_dir, model=model)
     full = os.path.join(work_dir, "transcript.json")
     with open(full, "w") as f:
-        json.dump({"words": words, "duration": duration}, f)
+        json.dump({"words": [list(w) for w in words], "duration": duration,
+                   "transcribe_config": TRANSCRIBE_CONFIG,
+                   "gap_fill": fill_meta}, f)
     return words, duration
+
+
+def ensure_transcript(mp3_path, work_dir):
+    """Load a cached transcript, running gap-fill if it is missing."""
+    full = os.path.join(work_dir, "transcript.json")
+    if not os.path.exists(full):
+        return transcribe_chunked(mp3_path, work_dir)
+    with open(full) as f:
+        data = json.load(f)
+    words = [tuple(w) for w in data.get("words") or []]
+    duration = data.get("duration")
+    if not duration:
+        duration = words[-1][1] if words else probe_duration(mp3_path)
+    gf = data.get("gap_fill") or {}
+    backup = os.path.join(work_dir, "transcript_pre_gapfill.json")
+    if not GAP_FILL_ENABLED:
+        # Fill off: return the first-pass words, even if an earlier
+        # filled run left a filled transcript.json behind.
+        if gf and os.path.exists(backup):
+            with open(backup) as f:
+                b = json.load(f)
+            return [tuple(w) for w in b.get("words") or []], float(
+                b.get("duration") or duration)
+        return words, float(duration)
+    if gf.get("version") == GAP_FILL_VERSION:
+        return words, float(duration)
+    chunks = sorted(glob.glob(os.path.join(work_dir, "chunk_*.json")))
+    if gf.get("version") == 2 and (os.path.exists(backup) or chunks):
+        # v2 -> v3: same Whisper output, junk filter only. The pre-fill
+        # words come from the rollback copy, else the cached chunks.
+        if os.path.exists(backup):
+            with open(backup) as f:
+                pre = [tuple(w) for w in (json.load(f).get("words") or [])]
+        else:
+            pre = []
+            for c in chunks:
+                with open(c) as f:
+                    pre.extend(tuple(w[:3]) for w in json.load(f)["words"])
+        words, fill_meta = _refilter_fill(pre, words, gf)
+        data["words"] = [list(w) for w in words]
+        data["gap_fill"] = fill_meta
+        with open(full, "w") as f:
+            json.dump(data, f)
+        return words, float(duration)
+    # Keep a rollback copy of the pre-fill transcript the first time.
+    # If a previous fill version is already in transcript.json, reload
+    # the backup so we do not fill already-filled words.
+    import shutil
+    if os.path.exists(backup):
+        with open(backup) as f:
+            data = json.load(f)
+        words = [tuple(w) for w in data.get("words") or []]
+        duration = data.get("duration") or duration
+    else:
+        shutil.copy2(full, backup)
+    words, fill_meta = fill_wordless_gaps(mp3_path, words, float(duration), work_dir)
+    data["words"] = [list(w) for w in words]
+    data["duration"] = float(duration)
+    data["gap_fill"] = fill_meta
+    with open(full, "w") as f:
+        json.dump(data, f)
+    return words, float(duration)
+
+
+def _iter_wordless_gaps(words, duration, min_gap=GAP_FILL_MIN_S):
+    """Gaps with no word overlap: before the first word, between words, after the last."""
+    duration = float(duration or 0.0)
+    items = sorted((float(w[0]), float(w[1])) for w in (words or []) if w[1] > w[0])
+    if duration <= 0 and items:
+        duration = items[-1][1]
+    out = []
+    if not items:
+        if duration >= min_gap:
+            out.append((0.0, duration))
+        return out
+    if items[0][0] >= min_gap:
+        out.append((0.0, items[0][0]))
+    for i in range(len(items) - 1):
+        gs, ge = items[i][1], items[i + 1][0]
+        if ge - gs >= min_gap:
+            out.append((gs, ge))
+    if duration - items[-1][1] >= min_gap:
+        out.append((items[-1][1], duration))
+    return out
+
+
+def _nonsilent_seconds(audio, sr=16000, thresh_db=GAP_FILL_SILENCE_DB, frame_s=0.05):
+    import numpy as np
+    if audio is None or len(audio) == 0:
+        return 0.0
+    thresh = 10 ** (thresh_db / 20.0)
+    frame = max(1, int(frame_s * sr))
+    n = 0.0
+    for i in range(0, len(audio), frame):
+        fr = audio[i:i + frame]
+        if len(fr) < frame // 2:
+            continue
+        rms = float(np.sqrt(np.mean(fr * fr) + 1e-12))
+        if rms >= thresh:
+            n += len(fr) / sr
+    return n
+
+
+def _load_wav_f32(path, sr=16000):
+    import numpy as np
+    out = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", path, "-ar", str(sr), "-ac", "1",
+         "-f", "f32le", "-acodec", "pcm_f32le", "-"],
+        capture_output=True, check=True).stdout
+    return np.frombuffer(out, dtype=np.float32)
+
+
+def _subtract_silences(span, silences):
+    s, e = span
+    pieces = [(s, e)]
+    for zs, ze in silences or []:
+        nxt = []
+        for a, b in pieces:
+            if ze <= a or zs >= b:
+                nxt.append((a, b))
+            else:
+                if a < zs:
+                    nxt.append((a, min(b, zs)))
+                if ze < b:
+                    nxt.append((max(a, ze), b))
+        pieces = [(a, b) for a, b in nxt if b - a > 0.05]
+    return pieces
+
+
+def _slice_spans(span, max_s):
+    s, e = span
+    if e - s <= max_s:
+        return [(s, e)]
+    out = []
+    t = s
+    while t < e:
+        out.append((t, min(e, t + max_s)))
+        t += max_s
+    return out
+
+
+def _plan_fill_slices(mp3_path, gaps):
+    """Compact ad-sized gaps are filled whole. Longer deserts (music
+    beds, half-transcribed chunks) are scanned with Silero VAD and only
+    the 6-75s speech islands are re-transcribed, so a 3-minute song is
+    not fed to Whisper.
+    """
+    slices = []
+    long = []
+    for g in gaps:
+        if g[1] - g[0] <= GAP_FILL_MAX_DIRECT_S:
+            slices.append(g)
+        else:
+            long.append(g)
+    if not long or not mp3_path or not os.path.exists(mp3_path):
+        return slices
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+    except ImportError:
+        # No VAD available: skip long deserts rather than re-transcribing
+        # minutes of music.
+        return slices
+    # Decode each long desert once (they can be a few minutes).
+    opts = VadOptions(threshold=0.35, min_silence_duration_ms=500,
+                      speech_pad_ms=600)
+    for s, e in long:
+        try:
+            import numpy as np
+            out = subprocess.run(
+                ["ffmpeg", "-v", "error", "-ss", f"{s:.3f}",
+                 "-t", f"{max(0.05, e - s):.3f}", "-i", mp3_path,
+                 "-ar", "16000", "-ac", "1",
+                 "-f", "f32le", "-acodec", "pcm_f32le", "-"],
+                capture_output=True, check=True).stdout
+            audio = np.frombuffer(out, dtype=np.float32)
+        except Exception as exc:
+            log(f"  gap-fill: could not decode long gap {s:.0f}-{e:.0f}s: {exc}")
+            continue
+        try:
+            hits = get_speech_timestamps(audio, opts, sampling_rate=16000)
+        except Exception as exc:
+            log(f"  gap-fill: VAD failed on {s:.0f}-{e:.0f}s: {exc}")
+            continue
+        islands = []
+        for h in hits:
+            hs = s + h["start"] / 16000.0
+            he = s + h["end"] / 16000.0
+            if he - hs < GAP_FILL_MIN_S:
+                continue
+            if islands and hs - islands[-1][1] < 1.0:
+                islands[-1] = (islands[-1][0], he)
+            else:
+                islands.append((hs, he))
+        for hs, he in islands:
+            if he - hs <= GAP_FILL_MAX_DIRECT_S:
+                slices.append((max(s, hs), min(e, he)))
+            else:
+                # A long VAD island (continuous speech the first pass
+                # dropped): take 75s slices of it.
+                slices.extend(_slice_spans((max(s, hs), min(e, he)),
+                                           GAP_FILL_MAX_DIRECT_S))
+    return slices
+
+
+def _keep_fill_words(slice_words, s, e):
+    """True when a gap's re-transcribed words look like real speech.
+
+    Music beds, applause and room tone transcribed in isolation come back
+    as a few stock phrases. Keep a slice only if it has enough words at
+    a speech-like rate, does not loop one sentence, and has no stock
+    hallucination phrase unless it is long dense speech.
+    """
+    n = len(slice_words)
+    dur = max(1e-6, float(e) - float(s))
+    if n < GAP_FILL_MIN_WORDS or n / dur < GAP_FILL_MIN_WPS:
+        return False
+    text = " ".join(str(w[2]).strip() for w in slice_words)
+    sents = [x.strip().lower() for x in re.split(r"[.!?]+", text) if x.strip()]
+    if sents:
+        top = max(sents.count(x) for x in set(sents))
+        if top >= 3 and top / len(sents) >= 0.5:
+            return False
+    if _FILL_HALLUCINATION_RE.search(text):
+        if n < GAP_FILL_DENSE_WORDS or n / dur < GAP_FILL_DENSE_WPS:
+            return False
+    return True
+
+
+def _refilter_fill(pre_words, post_words, meta):
+    """Upgrade a v2 fill (no junk filter) to v3 without re-running Whisper.
+    Every post word inside a listed gap is a fill word (gaps were wordless
+    in the pre-fill transcript)."""
+    keep = [tuple(w) for w in pre_words]
+    pre_set = set(keep)
+    gaps_out = []
+    added = 0
+    for g in meta.get("gaps") or []:
+        gs, ge = float(g["start"]), float(g["end"])
+        ws = [tuple(w) for w in post_words if gs <= float(w[0]) < ge]
+        ws = [w for w in ws if w not in pre_set]
+        if ws and _keep_fill_words(ws, gs, ge):
+            keep.extend(ws)
+            added += len(ws)
+            gaps_out.append({"start": gs, "end": ge, "n_words": len(ws)})
+    keep.sort(key=lambda w: (w[0], w[1]))
+    new = dict(meta)
+    new.update({"version": GAP_FILL_VERSION, "gaps": gaps_out,
+                "n_filled": len(gaps_out), "n_words_added": added,
+                "n_dropped_junk": len(meta.get("gaps") or []) - len(gaps_out),
+                "upgraded_from": meta.get("version")})
+    return keep, new
+
+
+def fill_wordless_gaps(mp3_path, words, duration, work_dir, model=None,
+                       transcribe_fn=None):
+    """Re-transcribe non-silent wordless gaps in isolation and merge.
+
+    Whisper sometimes drops whole windows in the middle of a 180s chunk
+    even though the same clip transcribes cleanly on its own. Only those
+    gaps are re-run; cached chunks are left alone. Returns (words, meta).
+    """
+    import time as _time
+    words = [tuple(w) for w in (words or [])]
+    duration = float(duration or 0.0)
+    gaps = _iter_wordless_gaps(words, duration, min_gap=GAP_FILL_MIN_S)
+    slices = _plan_fill_slices(mp3_path, gaps)
+    meta = {
+        "version": GAP_FILL_VERSION,
+        "n_gaps": len(gaps),
+        "n_slices": 0,
+        "n_filled": 0,
+        "n_words_added": 0,
+        "n_skipped_silent": 0,
+        "elapsed_s": 0.0,
+        "gaps": [],
+    }
+    if not slices or not mp3_path or not os.path.exists(mp3_path):
+        return words, meta
+    os.makedirs(work_dir, exist_ok=True)
+    if transcribe_fn is None:
+        if model is None:
+            model = load_model()
+        def transcribe_fn(wav_path):
+            segments, _ = transcribe_file(
+                model, wav_path, word_timestamps=True, language="en", beam_size=5,
+                vad_filter=False)
+            out = []
+            for seg in segments:
+                for w in (seg.words or []):
+                    out.append((w.start, w.end, w.word))
+            return out
+    t0 = _time.time()
+    added = []
+    fill_dir = os.path.join(work_dir, "gap_fill")
+    os.makedirs(fill_dir, exist_ok=True)
+    for s, e in slices:
+        wav = os.path.join(fill_dir, f"gap_{s:.0f}_{e:.0f}.wav")
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-ss", f"{s:.3f}",
+                 "-t", f"{max(0.05, e - s):.3f}", "-i", mp3_path,
+                 "-ar", "16000", "-ac", "1", wav],
+                check=True)
+            audio = _load_wav_f32(wav)
+            ns = _nonsilent_seconds(audio)
+            if ns < GAP_FILL_MIN_NONSILENT_S:
+                meta["n_skipped_silent"] += 1
+                if os.path.exists(wav):
+                    os.remove(wav)
+                continue
+            cwords = transcribe_fn(wav)
+        except Exception as exc:
+            log(f"  gap-fill {s:.0f}-{e:.0f}s failed: {exc}")
+            if os.path.exists(wav):
+                os.remove(wav)
+            continue
+        if os.path.exists(wav):
+            os.remove(wav)
+        shifted = []
+        for ws, we, wt in cwords:
+            # Keep words that land inside the gap (plus a 0.15s padding).
+            abs_s, abs_e = ws + s, we + s
+            if abs_e <= s - 0.15 or abs_s >= e + 0.15:
+                continue
+            shifted.append((max(s, abs_s), min(e, abs_e) if abs_e > s else abs_e, wt))
+        meta["n_slices"] += 1
+        if shifted and not _keep_fill_words(shifted, s, e):
+            meta["n_dropped_junk"] = meta.get("n_dropped_junk", 0) + 1
+            shifted = []
+        if shifted:
+            added.extend(shifted)
+            meta["n_filled"] += 1
+            meta["n_words_added"] += len(shifted)
+            meta["gaps"].append({"start": s, "end": e, "n_words": len(shifted)})
+            log(f"  gap-fill {s:.0f}-{e:.0f}s: +{len(shifted)} words")
+    try:
+        os.rmdir(fill_dir)
+    except OSError:
+        pass
+    if added:
+        words = sorted(list(words) + added, key=lambda w: (w[0], w[1]))
+    meta["elapsed_s"] = round(_time.time() - t0, 2)
+    if meta["n_filled"] or meta["n_skipped_silent"]:
+        log(f"  gap-fill: added {meta['n_words_added']} words in "
+            f"{meta['n_filled']} gaps ({meta['elapsed_s']}s)")
+    return words, meta
 
 
 def find_silences(mp3_path, work_dir, min_dur=1.5):
@@ -1613,6 +2019,8 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     candidates.extend([(s, e, l, 'underwrite') for s, e, l in _method_underwrite(words, silences)])
     candidates.extend([(s, e, l, 'edge') for s, e, l in _method_edge_adlike(words, silences)])
     candidates.extend([(s, e, l, 'xpromo') for s, e, l in _method_cross_promo(words, silences)])
+    if WORDLESS_VOTE:
+        candidates.extend([(s, e, l, 'wordless') for s, e, l in _method_wordless_gap(words, silences, mp3_path)])
 
     if not candidates:
         if candidates_out is not None:
@@ -4453,6 +4861,43 @@ def _v4vish_near(nw, i, radius=40):
                                     ("no", "advertisements")):
             return True
     return False
+
+
+
+def _method_wordless_gap(words, silences, mp3_path=None, duration=None):
+    """Weak vote: a non-silent stretch with no transcribed words.
+
+    Generic across genres. Produced DAI beds are often skipped mid-chunk
+    even when the audio is clearly speech or a music-and-voice bed.
+    This is corroboration only — never enough on its own (same rule as
+    reverb dry-island / voice). Cheap: word timestamps + silencedetect,
+    no extra model. After gap-fill most of these disappear; the vote
+    still covers residual gaps and transcripts we did not produce
+    (e.g. BLAB).
+    """
+    if not words:
+        return []
+    duration = float(duration) if duration else float(words[-1][1])
+    if silences:
+        duration = max(duration, max(e for _, e in silences))
+    if mp3_path and os.path.exists(mp3_path):
+        try:
+            duration = max(duration, probe_duration(mp3_path))
+        except Exception:
+            pass
+    raw = _iter_wordless_gaps(words, duration, min_gap=WORDLESS_VOTE_MIN_S)
+    out = []
+    for span in raw:
+        for s, e in _subtract_silences(span, silences):
+            dur = e - s
+            if not (WORDLESS_VOTE_MIN_S <= dur <= WORDLESS_VOTE_MAX_S):
+                continue
+            # Skip tiny leftover silence if silences were coarse: a
+            # fully-silent ffmpeg window already got subtracted. What
+            # remains is non-silent according to silencedetect.
+            out.append((s, e, "wordless-gap"))
+            log(f"  wordless-gap {s:.0f}s-{e:.0f}s ({dur:.0f}s)")
+    return out
 
 
 def discover_autosponsors(words, own_domains=None, existing=None):

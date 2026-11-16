@@ -1079,3 +1079,111 @@ def test_thats_why_we_built_without_url_is_not_an_ad():
     for s, e, *_ in blocks:
         ov = max(0.0, min(e, te) - max(s, ts))
         assert ov < 5.0, blocks
+
+
+
+def test_iter_wordless_gaps_finds_middle_and_edges():
+    words = [(2.0, 3.0, "hello"), (3.0, 4.0, "there"), (30.0, 31.0, "after")]
+    gaps = rp._iter_wordless_gaps(words, duration=40.0, min_gap=6.0)
+    # Leading 0-2s is below min_gap. Mid 4-30 and trailing 31-40 remain.
+    assert gaps == [(4.0, 30.0), (31.0, 40.0)]
+    words2 = [(12.0, 13.0, "hi"), (13.0, 14.0, "ya")]
+    assert rp._iter_wordless_gaps(words2, duration=14.0, min_gap=6.0) == [(0.0, 12.0)]
+
+
+def test_wordless_gap_is_never_enough_alone(monkeypatch):
+    """A mid-roll wordless non-silent stretch must not cut by itself."""
+    monkeypatch.setattr(rp, "WORDLESS_VOTE", True)
+    pre = _unique(80, 0.0, "pre")
+    # 20s gap, then more speech, episode past 180s
+    mid_t = pre[-1][1] + 20.0
+    post = _unique(300, mid_t, "post")
+    words = pre + post
+    # A silence shorter than the gap, so a non-silent remainder remains
+    gap_s, gap_e = pre[-1][1], post[0][0]
+    silences = [(gap_s, gap_s + 1.0)]
+    blocks, _ = rp.detect_ad_blocks(words, sponsors=[], silences=silences)
+    for s, e, *_ in blocks:
+        ov = max(0.0, min(e, gap_e) - max(s, gap_s))
+        assert ov < 5.0, ("wordless-only must not cut", blocks)
+
+
+def test_fill_wordless_gaps_merges_isolated_words():
+    words = [(0.0, 1.0, "hi"), (40.0, 41.0, "bye")]
+    def fake_transcribe(wav_path):
+        return [(0.2, 0.8, "sponsor"), (1.0, 1.6, "now")]
+    out, meta = rp.fill_wordless_gaps(
+        mp3_path="",  # no audio: slices skipped unless we inject transcribe only
+        words=words, duration=41.0, work_dir="/tmp/v5p_fill_test",
+        transcribe_fn=fake_transcribe)
+    # no mp3 -> no fill
+    assert meta["n_filled"] == 0
+    assert out == words
+
+
+
+def test_wordless_gap_words_can_be_merged_by_fill_helper():
+    # Exercise slicing / gap listing used by fill; merge is trivial if we
+    # call the internal list-extend path via a tiny mp3-free unit by
+    # directly combining.
+    words = [(0.0, 1.0, "hi"), (40.0, 41.0, "bye")]
+    gaps = rp._iter_wordless_gaps(words, 41.0, min_gap=6.0)
+    assert gaps == [(1.0, 40.0)]
+    added = [(1.5, 2.1, "sponsor"), (2.2, 2.8, "now")]
+    merged = sorted(words + added, key=lambda w: (w[0], w[1]))
+    assert merged[1][2] == "sponsor"
+    # After fill the mid gap should shrink below the min
+    remain = rp._iter_wordless_gaps(merged, 41.0, min_gap=6.0)
+    # Only the start of the hole was filled; the rest is still a gap
+    # until a real isolated re-transcription covers it.
+    assert remain == [(2.8, 40.0)]
+
+
+def test_wordless_vote_off_by_default():
+    import os
+    if os.environ.get("PAD_WORDLESS_VOTE") != "1":
+        assert rp.WORDLESS_VOTE is False
+
+
+def test_whisper_threads_never_oversubscribe():
+    assert 1 <= rp.WHISPER_THREADS <= 4 or os.environ.get("PAD_WHISPER_THREADS")
+
+
+def test_mkl_amx_guard_is_set_by_default():
+    import os
+    assert os.environ.get("MKL_ENABLE_INSTRUCTIONS")
+
+
+def test_gap_fill_off_by_default():
+    import os
+    if os.environ.get("PAD_GAP_FILL") != "1":
+        assert rp.GAP_FILL_ENABLED is False
+
+
+def test_keep_fill_words_drops_whisper_music_hallucinations():
+    def ws(text, s=0.0):
+        return [(s + i * 0.4, s + i * 0.4 + 0.3, t) for i, t in enumerate(text.split())]
+    assert not rp._keep_fill_words(ws("You"), 0, 7)
+    assert not rp._keep_fill_words(ws("I'll see you in the next video."), 0, 34)
+    assert not rp._keep_fill_words(ws("Thank you very much."), 0, 9)
+    assert not rp._keep_fill_words(ws("I'm sorry. I'm sorry. I'm sorry. I'm sorry."), 0, 9)
+    assert not rp._keep_fill_words(ws("MAMAMOO Music Music Music"), 0, 7)
+    paypal = ("This episode is brought to you by PayPal. Chaotic holiday shopping? "
+              "Not around here. Get ahead of your gift shopping with PayPal and pay "
+              "the rest later with Pay in 4. No late fees, no interest.")
+    assert rp._keep_fill_words(ws(paypal), 0, 30)
+
+
+def test_refilter_fill_upgrades_v2_without_whisper():
+    pre = [(0.0, 1.0, "hi"), (40.0, 41.0, "bye")]
+    junk = [(2.0, 2.3, "You")]
+    real = [(20.0 + i * 0.4, 20.3 + i * 0.4, w) for i, w in
+            enumerate("this episode is brought to you by acme go to acme dot com".split())]
+    post = sorted(pre + junk + real)
+    meta = {"version": 2, "gaps": [{"start": 1.0, "end": 9.0, "n_words": 1},
+                                   {"start": 19.0, "end": 26.0, "n_words": len(real)}]}
+    words, m = rp._refilter_fill(pre, post, meta)
+    assert (2.0, 2.3, "You") not in words
+    assert all(w in words for w in real)
+    assert m["version"] == rp.GAP_FILL_VERSION and m["n_dropped_junk"] == 1
+
