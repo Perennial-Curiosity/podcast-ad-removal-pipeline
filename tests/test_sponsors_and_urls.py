@@ -1291,3 +1291,20 @@ def test_soundchange_snap_grows_less_than_it_shrinks():
     c[408] = 5.0  # 8 s before the end: inward, within SOUNDCHANGE_SNAP_S
     out = rp._soundchange_snap_edges([(300.0, 416.0, "acme")], None, curve=c)
     assert out == [(300.0, 408.0, "acme")]
+
+
+def test_soundchange_trim_start_skips_ad_text():
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    c[330] = 9.0  # very strong change 30 s into the block
+    talk = [(300.0 + i, 300.6 + i, "and that was our story today") for i in range(0, 30, 2)]
+    ad = [(331.0 + i, 331.6 + i, "acme") for i in range(0, 60, 2)]
+    words = talk + ad
+    nw = rp.norm_words(words)
+    out = rp._soundchange_trim_starts([(300.0, 400.0, "acme")], c, words, nw, [])
+    assert out == [(330.0, 400.0, "acme")]
+    # same change, but the trimmed-off part is a spoken URL: keep the start
+    words2 = [(300.0 + i, 300.6 + i, "acme.com") for i in range(0, 30, 2)] + ad
+    out = rp._soundchange_trim_starts([(300.0, 400.0, "acme")], c, words2, rp.norm_words(words2), [])
+    assert out == [(300.0, 400.0, "acme")]

@@ -224,6 +224,18 @@ SOUNDCHANGE_SNAP_OUT_S = 5    # outward search (growing a block)
 SOUNDCHANGE_PCT = 95.0
 SOUNDCHANGE_W = 4
 SOUNDCHANGE_DIMS = 24
+# Sound-change start trim (Experiment 17b, OFF by default;
+# PAD_SOUNDCHANGE_TRIM=1). A block whose text-based start runs into
+# show talk is trimmed to a very strong change-point (episode top
+# 100 - SOUNDCHANGE_TRIM_PCT %) inside its first SOUNDCHANGE_TRIM_S
+# seconds, but only when the trimmed-off part has no ad-text evidence
+# (no URL, sponsor name, promo phrase or opening cue), so host-read and
+# same-fill ads that run up to an inserted slot are kept. Ends are not
+# trimmed (no gain in Experiment 17b).
+SOUNDCHANGE_TRIM = os.environ.get("PAD_SOUNDCHANGE_TRIM") == "1"
+SOUNDCHANGE_TRIM_S = 90
+SOUNDCHANGE_TRIM_PCT = 98.0
+SOUNDCHANGE_TRIM_MIN_S = 8
 # Whisper threads: faster-whisper's own default is 4; never use every
 # core (8 threads on 8 vCPUs was slower and, with AMX on, corrupted).
 WHISPER_THREADS = int(os.environ.get("PAD_WHISPER_THREADS") or
@@ -3809,8 +3821,16 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         tag="post-grow refine end")
     blocks = _extend_edge_through_leading_gap(sorted(blocks), words, nw)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
-    if SOUNDCHANGE_SNAP and mp3_path and blocks:
-        blocks = _soundchange_snap_edges(sorted(blocks), mp3_path)
+    if (SOUNDCHANGE_SNAP or SOUNDCHANGE_TRIM) and mp3_path and blocks:
+        try:
+            _sc_curve = _soundchange_curve(_spec_per_second(_load_wav_f32(mp3_path)))
+        except Exception as exc:
+            log(f"  sound-change: unavailable ({exc!r})")
+            _sc_curve = None
+        if _sc_curve is not None and SOUNDCHANGE_SNAP:
+            blocks = _soundchange_snap_edges(sorted(blocks), mp3_path, curve=_sc_curve)
+        if _sc_curve is not None and SOUNDCHANGE_TRIM:
+            blocks = _soundchange_trim_starts(sorted(blocks), _sc_curve, words, nw, sponsors)
 
     # Final length validation (M25): the same-label and brand-orphan
     # merges and the fragment growth / pod merge above can push a block past MAX_AD_LEN. Drop over-long
@@ -6254,6 +6274,39 @@ def _soundchange_snap_edges(blocks, mp3_path, curve=None):
         if (s2, e2) != (s, e):
             log(f"  sound-change snap {s:.1f}-{e:.1f}s -> {s2:.1f}-{e2:.1f}s ('{l}')")
         out.append((s2, e2, l))
+    return out
+
+
+def _soundchange_trim_starts(blocks, curve, words, nw, sponsors):
+    """See SOUNDCHANGE_TRIM: move a block start inward to the strongest
+    change-point peak in its first SOUNDCHANGE_TRIM_S seconds when the
+    trimmed-off part carries no ad-text evidence. Keeps at least
+    max(15 s, half the block)."""
+    import numpy as np
+    c = curve
+    n = len(c)
+    th = np.percentile(c, SOUNDCHANGE_TRIM_PCT)
+    variants = [v for sp in (sponsors or []) for v in sp.get('variants', [])]
+    out = []
+    for blk in blocks:
+        s, e = blk[0], blk[1]
+        keep = max(15.0, 0.5 * (e - s))
+        lo = max(2, int(s + SOUNDCHANGE_TRIM_MIN_S))
+        hi = min(n - 2, int(s + SOUNDCHANGE_TRIM_S))
+        cand = []
+        for j in range(lo, hi):
+            if c[j] < th or c[j] != c[j - 2:j + 3].max() or e - j < keep:
+                continue
+            if (_adish_in_window(words, nw, s, j, variants)
+                    or _window_has_strong_commercial(words, nw, s, j)
+                    or _has_opening_cue(words, nw, s, j)):
+                continue
+            cand.append(j)
+        if cand:
+            j = max(cand, key=lambda k: c[k])
+            log(f"  sound-change trim start {s:.1f}s -> {j:.1f}s (end {e:.1f}s, '{blk[2]}')")
+            blk = (float(j),) + tuple(blk[1:])
+        out.append(blk)
     return out
 
 
