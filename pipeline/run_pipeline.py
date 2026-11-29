@@ -97,9 +97,6 @@ ORPHAN_GAP_MAX = 180.0
 # dropped). Only pauses up to this long count as a silence to snap
 # across; the adjacent-pause rule still applies to longer ones.
 SNAP_INSIDE_MAX_PAUSE = 10.0
-# TEMP (rebase A/B, removed before merge): 'densest' = Muse M11,
-# 'groups' = Grok v5 one-window-per-90s-group.
-ORPHAN_SPLIT_MODE = os.environ.get("PAD_ORPHAN_MODE", "densest")
 
 # Shared spoken-URL TLD set (M15): the single canonical list.
 # find_url_positions, extract_sponsors, the single-cluster anchor check,
@@ -3481,7 +3478,12 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         mention_times = []
         if variants:
             for h in find_mentions(_nw_heat, variants):
-                mention_times.append(words[h][0])
+                # Only mentions inside this orphan window: with one
+                # window per sponsor (Muse M11 densest cluster) the
+                # episode-wide mention span made "near a mention" cover
+                # the whole episode (Radiolab show-name orphan).
+                if s <= words[h][0] <= e:
+                    mention_times.append(words[h][0])
         if not mention_times:
             mention_times = [(s + e) / 2]
         core_s = min(mention_times) - ORPHAN_CORROBORATE_PAD
@@ -5278,27 +5280,21 @@ def _method_brand_orphan(words, sponsors, silences):
         if _expand_segment(words, nw, silences, hits, sp["label"]):
             continue  # the full brand method already handles it
         times = sorted(words[i][0] for i in hits)
-        if ORPHAN_SPLIT_MODE == "densest":
-            # Muse M11: split at gaps > ORPHAN_GAP_MAX and keep only
-            # the DENSEST cluster (most mentions; ties -> earliest): a
-            # genuine read mentions the brand throughout, so it is the
-            # densest cluster; far-apart mentions are separate reads /
-            # content and are ignored (one segment per cluster turned
-            # every scattered content mention into its own block,
-            # SB FP 40 -> 59).
-            _gap = ORPHAN_GAP_MAX
-        else:
-            # Grok: one window per 90s mention group (oracle brand
-            # "Made" used to cover 155-729s).
-            _gap = 90.0
+        # Muse M11: split at gaps > ORPHAN_GAP_MAX and keep only the
+        # DENSEST cluster (most mentions; ties -> earliest): a genuine
+        # read mentions the brand throughout, so it is the densest
+        # cluster; far-apart mentions are separate reads / content and
+        # are ignored (one segment per cluster turned every scattered
+        # content mention into its own block, SB FP 40 -> 59). Grok's
+        # one-window-per-90s-group variant was A/B'd in the rebase
+        # (EVAL_LOG Experiment 15) and lost on BLAB and batch2 brands.
         clusters = [[times[0]]]
         for _t in times[1:]:
-            if _t - clusters[-1][-1] > _gap:
+            if _t - clusters[-1][-1] > ORPHAN_GAP_MAX:
                 clusters.append([_t])
             else:
                 clusters[-1].append(_t)
-        if ORPHAN_SPLIT_MODE == "densest":
-            clusters = [max(clusters, key=lambda c: (len(c), -c[0]))]
+        clusters = [max(clusters, key=lambda c: (len(c), -c[0]))]
         for _cl in clusters:
             start, end = max(0.0, _cl[0] - 45.0), _cl[-1] + 45.0
             # Prefer a long pause just before the first mention / just
