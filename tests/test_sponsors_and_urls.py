@@ -1259,6 +1259,7 @@ def test_bumper_straddle_snap_extends_ad_copy_and_trims_show_audio():
     # A run wholly inside never truncates a pod; moves beyond the cap are ignored.
     assert rp._bumper_straddle_snap([(100.0, 200.0)], [(120.0, 150.0, 0.9)]) == [(100.0, 200.0)]
     assert rp._bumper_straddle_snap([(100.0, 200.0)], [(40.0, 130.0, 0.9)]) == [(100.0, 200.0)]
+    assert rp._bumper_straddle_snap([(100.0, 200.0)], [(90.0, 130.0, 0.9)]) == [(100.0, 200.0)]  # > 5 s cap
 
 
 def test_bumper_runs_find_a_repeated_sting():

@@ -206,8 +206,9 @@ MUSICBED_EDGE_S = 8
 # diagonal (constant-lag) runs, edges refined at 0.2 s. A run that
 # straddles a block edge moves that edge: mostly inside the block ->
 # ad copy, extend to cover it; mostly outside -> show audio, trim to
-# exclude it. Never moves an edge more than BUMPER_MAX_MOVE_S and never
-# creates or drops a block. Other episodes come from PAD_BUMPER_LIBRARY
+# exclude it. Never moves an edge more than BUMPER_MAX_MOVE_S (5 s) and
+# never creates or drops a block. Within-episode repeats are off by
+# default (PAD_BUMPER_SELF=1): they grew 'duplicate' FP blocks on V4V. Other episodes come from PAD_BUMPER_LIBRARY
 # (a per-show dir of .npz features or audio) or PAD_BUMPER_LIBRARY_MAP
 # (JSON {audio path or basename: [paths]}); PAD_BUMPER_LIBRARY_WRITE=1
 # saves this episode's features into the library dir for later ones.
@@ -220,7 +221,8 @@ BUMPER_WIN_THR = 0.80
 BUMPER_FRAME_THR = 0.45
 BUMPER_MIN_C = 0.60
 BUMPER_MIN_LEN_S = 2.5
-BUMPER_MAX_MOVE_S = 20.0
+BUMPER_MAX_MOVE_S = float(os.environ.get("PAD_BUMPER_MAX_MOVE", 5.0))
+BUMPER_USE_SELF = os.environ.get("PAD_BUMPER_SELF", "0") == "1"
 BUMPER_MAX_LIBRARY = 6
 MUSICBED_ALIGN_S = 20.0
 # Per-episode calibration: the vote is enabled only when the episode's
@@ -6326,8 +6328,10 @@ def _bumper_load(p):
     return _bumper_features(p)
 
 
-def _bumper_runs(mp3_path):
+def _bumper_runs(mp3_path, use_self=None):
     """Repeat runs [(s, e, corr)] in this episode (self + show library)."""
+    if use_self is None:
+        use_self = BUMPER_USE_SELF
     import numpy as np
     Fq = _bumper_features(mp3_path)
     if len(Fq) < BUMPER_WIN * 4:
@@ -6338,8 +6342,9 @@ def _bumper_runs(mp3_path):
         np.savez_compressed(os.path.join(
             d, os.path.splitext(os.path.basename(mp3_path))[0] + ".npz"), F=Fq)
     runs = []
-    t, r, lag = _bumper_best_match(Fq, Fq, True)
-    runs += _bumper_refine(Fq, Fq, _bumper_diag_runs(t, r, lag), True)
+    if use_self:
+        t, r, lag = _bumper_best_match(Fq, Fq, True)
+        runs += _bumper_refine(Fq, Fq, _bumper_diag_runs(t, r, lag), True)
     for p in _bumper_library(mp3_path):
         try:
             Fc = _bumper_load(p)
