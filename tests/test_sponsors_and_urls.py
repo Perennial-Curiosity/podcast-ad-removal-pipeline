@@ -1337,3 +1337,13 @@ def test_pod_promote_and_merge():
              (800.0, 850.0, "lone", "url")]     # isolated: stays a suspect
     out = rp._pod_promote_and_merge(blocks, cands, talk, nw, [])
     assert [(s, e) for s, e, _ in out] == [(100.0, 270.0), (600.0, 660.0)]
+
+
+def test_pod_merge_strict_needs_sponsorship_language(monkeypatch):
+    talk = [(float(i), i + 0.6, "and that was our story today") for i in range(0, 1000, 2)]
+    nw = rp.norm_words(talk)
+    blocks = [(100.0, 160.0, "a")]
+    cands = [(162.0, 210.0, "showsite", "url")]  # bare URL next to an ad (e.g. contact address)
+    monkeypatch.setattr(rp, "POD_MERGE_STRICT", True)
+    out = rp._pod_promote_and_merge(blocks, cands, talk, nw, [])
+    assert [(s, e) for s, e, _ in out] == [(100.0, 160.0)]

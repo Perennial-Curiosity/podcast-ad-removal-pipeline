@@ -243,6 +243,9 @@ SOUNDCHANGE_PODGUARD = os.environ.get("PAD_SOUNDCHANGE_PODGUARD") == "1"
 POD_MERGE = os.environ.get("PAD_POD_MERGE") == "1"
 POD_GAP_S = 45.0
 POD_TIGHT_GAP_S = 6.0
+# Exp 19b: promotion needs sponsorship language (strong commercial or an
+# opening cue) and the promoted start moves to that opening cue.
+POD_MERGE_STRICT = os.environ.get("PAD_POD_MERGE_STRICT") == "1"
 SOUNDCHANGE_TRIM_S = 90
 SOUNDCHANGE_TRIM_PCT = 98.0
 SOUNDCHANGE_TRIM_MIN_S = 8
@@ -6333,6 +6336,21 @@ def _pod_promote_and_merge(blocks, candidates, words, nw, sponsors):
         b0, b1 = b[0], b[1]
         return gap_ok(a1, b0) if a1 <= b0 else (gap_ok(b1, a0) if b1 <= a0 else True)
 
+    def evidence(x):
+        # sponsorship language in the suspect or the 30 s before it; a bare
+        # URL (e.g. the show's own contact address) is not enough
+        return (_window_has_strong_commercial(words, nw, x[0] - 30, x[1])
+                or bool(_has_opening_cue(words, nw, x[0] - 30, x[1])))
+
+    def refine_start(x):
+        if not POD_MERGE_STRICT:
+            return x
+        cues = _has_opening_cue(words, nw, x[0] - 30, x[0] + 30) or []
+        cues = [t for t, _ in cues if not any(bs <= t < be for bs, be, _ in blocks)]
+        if cues:
+            return (float(min(cues)), x[1], x[2])
+        return x
+
     promoted = []
     changed = True
     while changed:
@@ -6340,8 +6358,16 @@ def _pod_promote_and_merge(blocks, candidates, words, nw, sponsors):
         for x in list(sus):
             anchors = blocks + promoted
             others = [y for y in sus if y is not x and y[2] != x[2]]
-            if any(near(x, a) for a in anchors) or any(near(x, y) for y in others):
-                promoted.append(x)
+            if POD_MERGE_STRICT:
+                # needs its own sponsorship evidence plus a neighbour, or
+                # chains onto an already promoted (evidenced) suspect
+                ok = ((evidence(x) and (any(near(x, a) for a in anchors)
+                                         or any(near(x, y) for y in others)))
+                      or any(near(x, p) for p in promoted))
+            else:
+                ok = any(near(x, a) for a in anchors) or any(near(x, y) for y in others)
+            if ok:
+                promoted.append(refine_start(x))
                 sus.remove(x)
                 changed = True
     for s, e, l in promoted:

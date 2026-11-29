@@ -1894,3 +1894,41 @@ Takeaways:
   without a URL). Candidates: an explicit-announcement cue ("you're listening to
   an ad"), legal-tail anchors ("fees/terms may apply"), and underwriting-chain
   extension.
+
+### Experiment 19b: `PAD_POD_MERGE_STRICT=1` (sc-pod2 = sc-pod + strict)
+
+- Promotion now needs sponsorship language (a strong commercial cue or an opening
+  cue in the suspect or the 30 s before it). A suspect without it may still chain
+  onto an already promoted suspect.
+- The promoted start moves to the opening cue.
+- This stops Throughline's own contact URL ("throughline at npr.org") from
+  dragging its end-credits slot 84 s early.
+
+| gate | sc-t1 | sc-pg | sc-pod2 |
+|---|---|---|---|
+| batch1 notes | 44.6 | 44.6 | 44.6 |
+| BLAB48 F1 / signed start / abs start | 39.2 / -2.44 / 15.59 | 39.2 / -2.44 / 15.59 | 39.6 / **-5.68 / 18.83** |
+| V4V | 1.71% / 1.11 per h | 1.71% / 1.11 per h | 1.72% / 1.06 per h |
+| snap diag | 5.44/8.78/4.86 | same | same |
+| batch2 notes / brands F1 | 40.3 / 50.8 | 40.3 / 50.8 | 40.3 / 50.8 (signed start +7.27 / +3.98) |
+| DAI diff F1 / start / ≤2 s | 77.3 / -8.84 / 44% | 77.3 / -9.31 / 41% | 77.3 / -9.31 / 38% |
+| **DAI diff+supp** P/R/F1 (TP/FP/FN) | 81.5/75.9/78.6 (22/5/7) | 85.2/79.3/82.1 (23/4/6) | 96.3/89.7/**92.9** (26/1/3) |
+| DAI diff+supp start signed/abs, end signed/abs | -0.90/11.48, -2.46/2.47 | -0.72/11.47, -2.19/2.55 | -0.72/**10.23**, -5.36/**6.35** |
+
+Per-genre DAI F1 for sc-pod2:
+- diff+supp: business 100, comedy 75, health 100, history 100, interviews 100,
+  news 100, sports 75, true crime 100. No genre drops; health, interviews and
+  sports go up.
+- diff: health 100 → 80. The extra "FP" is Science Vs' real Chase+Zepbound pod
+  (133-268), which diff GT can't see. Sports goes 57 → 67.
+
+The new DAI TPs are Radiolab 890-996 (GT pod 891-1064), Science Vs 133-268 (GT
+134-259) and the Athletic pre-roll 0-90 (GT 0-120). The rise in diff+supp |end|
+comes from these newly matched breaks: Athletic's end is 30 s short and Science
+Vs' end is 9 s long. Ends that were already matched did not get worse.
+
+**The open concern is BLAB start edges** (-2.44 → -5.68 s signed, |start| +3.2 s,
+at the same F1). They come from merging blocks across short gaps (sc-pod shows
+the same). This is why sc-pod2 stays off pending review. Next: limit the
+accepted+accepted tight merge, or skip it when the gap holds a topic shift, and
+re-check BLAB edges.
