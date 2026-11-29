@@ -1390,6 +1390,8 @@ def test_repeat_ad_blocks_floor_label_and_house_plugs():
                                 candidates=[(6050.0, 6090.0, "url:pepperbox")]) == []
     assert rp._repeat_ad_blocks(pep, pr, [(6085.0, 6150.0, "x")], duration=8000,
                                 house_plugs=hp) == [(6085.0, 6150.0, "x")]
+    assert rp._repeat_ad_house_plug("one of my favorite shows on pepper box right now", hp)
+    assert not rp._repeat_ad_house_plug("this episode is brought to you by acme dot com", hp)
     pat = [(3001.0, 3001.5, "support"), (3001.5, 3002.0, "the"), (3002.0, 3002.5, "show"),
            (3002.5, 3003.0, "at"), (3003.0, 3003.5, "patreon.com")]
     assert rp._repeat_ad_blocks(pat, [(3000.0, 3020.0, 0.9, 0), (3021.0, 3040.0, 0.9, 1)], [],

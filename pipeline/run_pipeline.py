@@ -6681,9 +6681,8 @@ _REPEAT_AD_URL = re.compile(r"\b[a-z0-9-]{2,}\s?(?:\.|dot)\s?(?:com|org|net|io|a
 # segment naming one neither creates nor grows a block (Muse, PR #8:
 # Unsubscribe 287 Pepperbox read at ~6055-6085 s, Patreon reads).
 _REPEAT_AD_HOUSE = (
-    "patreon", "become a patron", "become a member", "support the show",
-    "support this show", "support us", "our merch", "merch store",
-    "membership", "members only", "join the club",
+    "patreon", "become a patron", "support the show", "support this show",
+    "support us on", "our merch", "merch store", "our membership",
 )
 
 
@@ -6698,9 +6697,14 @@ def _repeat_ad_house_plug(text, house_plugs=None):
     t = " " + text.lower() + " "
     if any(p in t for p in _REPEAT_AD_HOUSE):
         return True
+    # Whisper splits names ("pepper box"): also match with spaces removed.
+    flat = re.sub(r"[^a-z0-9.]", "", t)
     for hp in (HOUSE_PLUGS if house_plugs is None else house_plugs):
-        if any(re.search(r"\b" + re.escape(v.lower()) + r"\b", t) for v in hp.get("variants", ())):
-            return True
+        for v in hp.get("variants", ()):
+            v = v.lower()
+            if re.search(r"\b" + re.escape(v) + r"\b", t) or \
+                    (len(v) >= 6 and re.sub(r"[^a-z0-9.]", "", v) in flat):
+                return True
     return False
 
 
