@@ -233,6 +233,16 @@ SOUNDCHANGE_DIMS = 24
 # same-fill ads that run up to an inserted slot are kept. Ends are not
 # trimmed (no gain in Experiment 17b).
 SOUNDCHANGE_TRIM = os.environ.get("PAD_SOUNDCHANGE_TRIM") == "1"
+# Exp 19: never snap an edge *inward* when the stretch it would cut off
+# carries ad-text evidence (the change point is then most likely the seam
+# between two ads of the same break, not the ad/content boundary).
+SOUNDCHANGE_PODGUARD = os.environ.get("PAD_SOUNDCHANGE_PODGUARD") == "1"
+# Exp 19: ad breaks are pods. Promote single-vote URL suspects that sit
+# next to an accepted block (or next to a URL suspect for another brand)
+# and merge neighbouring ad blocks whose gap is tiny or reads as an ad.
+POD_MERGE = os.environ.get("PAD_POD_MERGE") == "1"
+POD_GAP_S = 45.0
+POD_TIGHT_GAP_S = 6.0
 SOUNDCHANGE_TRIM_S = 90
 SOUNDCHANGE_TRIM_PCT = 98.0
 SOUNDCHANGE_TRIM_MIN_S = 8
@@ -3828,9 +3838,13 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
             log(f"  sound-change: unavailable ({exc!r})")
             _sc_curve = None
         if _sc_curve is not None and SOUNDCHANGE_SNAP:
-            blocks = _soundchange_snap_edges(sorted(blocks), mp3_path, curve=_sc_curve)
+            blocks = _soundchange_snap_edges(sorted(blocks), mp3_path, curve=_sc_curve,
+                                                 words=words, nw=nw, sponsors=sponsors)
         if _sc_curve is not None and SOUNDCHANGE_TRIM:
             blocks = _soundchange_trim_starts(sorted(blocks), _sc_curve, words, nw, sponsors)
+
+    if POD_MERGE and blocks:
+        blocks = _pod_promote_and_merge(blocks, candidates, words, nw, sponsors)
 
     # Final length validation (M25): the same-label and brand-orphan
     # merges and the fragment growth / pod merge above can push a block past MAX_AD_LEN. Drop over-long
@@ -6229,7 +6243,7 @@ def _soundchange_curve(feats):
     return c
 
 
-def _soundchange_snap_edges(blocks, mp3_path, curve=None):
+def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, sponsors=None):
     """Move each block edge to the nearest strong change-point peak
     (inward within SOUNDCHANGE_SNAP_S, outward within
     SOUNDCHANGE_SNAP_OUT_S; see SOUNDCHANGE_SNAP). Never moves an
@@ -6248,6 +6262,13 @@ def _soundchange_snap_edges(blocks, mp3_path, curve=None):
     n = len(c)
     th = np.percentile(c, SOUNDCHANGE_PCT)
 
+    guard = SOUNDCHANGE_PODGUARD and words is not None
+    variants = [v for sp in (sponsors or []) for v in sp.get('variants', [])]
+
+    def adish(t0, t1):
+        return (_adish_in_window(words, nw, t0, t1, variants)
+                or _window_has_strong_commercial(words, nw, t0, t1))
+
     def snap(t, side):
         # outward = earlier for a start, later for an end
         back, fwd = ((SOUNDCHANGE_SNAP_OUT_S, SOUNDCHANGE_SNAP_S) if side == "start"
@@ -6256,6 +6277,11 @@ def _soundchange_snap_edges(blocks, mp3_path, curve=None):
         hi = min(n, int(round(t + fwd)) + 1)
         cand = [j for j in range(lo, hi)
                 if c[j] >= th and c[j] == c[max(0, j - 2):j + 3].max()]
+        if guard:
+            # an inward move must not cut off ad text
+            cand = [j for j in cand
+                    if not ((side == "start" and j > t + 0.5 and adish(t, j))
+                            or (side == "end" and j < t - 0.5 and adish(j, t)))]
         if not cand:
             return t
         return float(min(cand, key=lambda j: abs(j - t)))
@@ -6276,6 +6302,67 @@ def _soundchange_snap_edges(blocks, mp3_path, curve=None):
         out.append((s2, e2, l))
     return out
 
+
+
+def _pod_promote_and_merge(blocks, candidates, words, nw, sponsors):
+    """See POD_MERGE. Generic: no sponsor names, only adjacency plus the
+    shared ad-text evidence helpers."""
+    variants = [v for sp in (sponsors or []) for v in sp.get('variants', [])]
+
+    def gap_ok(a_end, b_start):
+        g = b_start - a_end
+        if g <= POD_TIGHT_GAP_S:
+            return True
+        if g > POD_GAP_S:
+            return False
+        return (_adish_in_window(words, nw, a_end, b_start, variants)
+                or _window_has_strong_commercial(words, nw, a_end, b_start))
+
+    blocks = sorted((float(b[0]), float(b[1]), b[2]) for b in blocks)
+    sus = []
+    for s, e, label, method in candidates:
+        if method != 'url' or not (MIN_AD_LEN <= e - s <= MAX_AD_LEN):
+            continue
+        if any(s < be and e > bs for bs, be, _ in blocks):
+            continue
+        sus.append((float(s), float(e), label))
+    sus.sort()
+
+    def near(a, b):
+        a0, a1 = a[0], a[1]
+        b0, b1 = b[0], b[1]
+        return gap_ok(a1, b0) if a1 <= b0 else (gap_ok(b1, a0) if b1 <= a0 else True)
+
+    promoted = []
+    changed = True
+    while changed:
+        changed = False
+        for x in list(sus):
+            anchors = blocks + promoted
+            others = [y for y in sus if y is not x and y[2] != x[2]]
+            if any(near(x, a) for a in anchors) or any(near(x, y) for y in others):
+                promoted.append(x)
+                sus.remove(x)
+                changed = True
+    for s, e, l in promoted:
+        log(f"  pod promote url suspect '{l}': {s:.0f}s-{e:.0f}s")
+    allb = sorted(blocks + [(s, e, f"pod/url:{l}") for s, e, l in promoted])
+    out = []
+    pset = {(s, e) for s, e, _ in promoted}
+    for s, e, l in allb:
+        # two accepted blocks merge only across a tight gap (a separate
+        # splitter decided they differ); a promoted suspect joins its
+        # neighbour across any short gap that reads as an ad
+        tight = out and s - out[-1][1] <= POD_TIGHT_GAP_S
+        either_promoted = out and ((s, e) in pset or out[-1][3])
+        if out and (tight or (either_promoted and gap_ok(out[-1][1], s))) \
+                and max(e, out[-1][1]) - out[-1][0] <= MAX_AD_LEN:
+            ps, pe, pl, pp = out[-1]
+            log(f"  pod merge {ps:.0f}s-{pe:.0f}s + {s:.0f}s-{e:.0f}s")
+            out[-1] = (ps, max(pe, e), pl, pp or (s, e) in pset)
+        else:
+            out.append((s, e, l, (s, e) in pset))
+    return [(s, e, l) for s, e, l, _ in out]
 
 def _soundchange_trim_starts(blocks, curve, words, nw, sponsors):
     """See SOUNDCHANGE_TRIM: move a block start inward to the strongest

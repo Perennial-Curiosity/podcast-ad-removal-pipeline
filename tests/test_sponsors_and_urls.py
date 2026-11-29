@@ -1308,3 +1308,32 @@ def test_soundchange_trim_start_skips_ad_text():
     words2 = [(300.0 + i, 300.6 + i, "acme.com") for i in range(0, 30, 2)] + ad
     out = rp._soundchange_trim_starts([(300.0, 400.0, "acme")], c, words2, rp.norm_words(words2), [])
     assert out == [(300.0, 400.0, "acme")]
+
+
+def test_soundchange_podguard_keeps_inward_ad_text(monkeypatch):
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    c[306] = 5.0  # change 6 s inside the block start (seam between two ads)
+    url = [(300.0 + i, 300.6 + i, "acme.com") for i in range(0, 6, 2)]
+    ad = [(307.0 + i, 307.6 + i, "zork") for i in range(0, 90, 2)]
+    words = url + ad
+    nw = rp.norm_words(words)
+    monkeypatch.setattr(rp, "SOUNDCHANGE_PODGUARD", False)
+    assert rp._soundchange_snap_edges([(300.0, 400.0, "x")], None, curve=c, words=words, nw=nw)[0][0] == 306.0
+    monkeypatch.setattr(rp, "SOUNDCHANGE_PODGUARD", True)
+    assert rp._soundchange_snap_edges([(300.0, 400.0, "x")], None, curve=c, words=words, nw=nw)[0][0] == 300.0
+    # plain show talk before the change: the inward snap still happens
+    talk = [(300.0 + i, 300.6 + i, "and that was our story today") for i in range(0, 6, 2)]
+    w2 = talk + ad
+    assert rp._soundchange_snap_edges([(300.0, 400.0, "x")], None, curve=c, words=w2, nw=rp.norm_words(w2))[0][0] == 306.0
+
+
+def test_pod_promote_and_merge():
+    talk = [(float(i), i + 0.6, "and that was our story today") for i in range(0, 1000, 2)]
+    nw = rp.norm_words(talk)
+    blocks = [(100.0, 160.0, "a"), (163.0, 220.0, "b"), (600.0, 660.0, "c")]
+    cands = [(222.0, 270.0, "zork", "url"),     # next to an accepted block: promoted
+             (800.0, 850.0, "lone", "url")]     # isolated: stays a suspect
+    out = rp._pod_promote_and_merge(blocks, cands, talk, nw, [])
+    assert [(s, e) for s, e, _ in out] == [(100.0, 270.0), (600.0, 660.0)]

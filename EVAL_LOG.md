@@ -1817,3 +1817,80 @@ Takeaways:
   *between* two ads in the pod. That is the known failure mode of change-point
   snapping inside pods. The edge gains remain: |end| 2.99 → 2.47, within-2 s
   43 → 55% (snap+trim).
+
+## Experiment 19: sound-change pod guard and pod promotion/merge (both flagged, default off)
+
+Labels: sc-t1 = PR #7 snap + trim (baseline); sc-pg = + `PAD_SOUNDCHANGE_PODGUARD=1`;
+sc-pod = sc-pg + `PAD_POD_MERGE=1`.
+
+**Pod guard (`PAD_SOUNDCHANGE_PODGUARD`).** The sound-change snap may not move an
+edge *inward* to a change point when the stretch it would cut off contains
+ad-text evidence (`_adish_in_window` or `_window_has_strong_commercial`).
+Outward moves and inward moves over plain show talk are unchanged.
+
+**Pod promote and merge (`PAD_POD_MERGE`).** This uses no sponsor names, only
+adjacency plus the existing ad-text helpers.
+- It promotes a single-vote URL suspect when it sits within 45 s of an accepted
+  block, or of a URL suspect for a different brand, and the gap between them is
+  ≤ 6 s or reads as an ad.
+- A promoted block then merges with its neighbour across such a gap.
+- Two accepted blocks merge only across a gap of ≤ 6 s, so `_split_glued_midrolls`
+  decisions that left larger gaps stand.
+
+### Why the supplemental breaks were missed (diagnosis logs)
+
+| break | what fired | text cues present | cause |
+|---|---|---|---|
+| Radiolab 891-1064 | only Odoo 966-996 (cta+url); BetterHelp was a *single-vote URL suspect* 915-965 | "sponsored by", "WNYC Studios is supported by" ×3, URLs | single URL vote is not cut; Wise and Planet Visionaries are underwriting with no URL |
+| Athletic 0-120 | Dell/Apollo cta+edge+url 0-90, then `_split_glued_midrolls` split it into 0-48 + 52-90 | Apollo URL repeated at 113-117 | split inside a pod; end refined to 90 although the ad runs to 119 |
+| Athletic 1368-1482 | Gusto single-vote URL suspect 1397-1451; Verizon nothing | host-read Gusto with URL ×3; Verizon produced spot, legal tail, no URL | single URL vote; no URL in the Verizon spot |
+| Daily Show 0-32 Carvana | nothing | "You're listening to a quick ad", "fees may apply" | no URL or brand cluster; no detector for explicit ad announcements |
+| Daily Show 1913-1931 McDonald's | nothing | 15 s produced spot, brand ×2, no URL | below every text detector's evidence floor |
+| Science Vs 134-259 | Chase 115-169 and Lilly 214-268, both single-vote URL suspects | "brought to you by Chase", Rx safety text | single URL votes, never combined |
+
+### Gates
+
+| gate | sc-t1 | sc-pg | sc-pod |
+|---|---|---|---|
+| batch1 notes F1 (≥44.6) | 44.6 | 44.6 | **44.3** (one extra FP) |
+| BLAB48 F1 (39.2) | 39.2 | 39.2 | 39.6 |
+| V4V clean FP | 1.71% / 1.11 per h | 1.71% / 1.11 per h | 1.72% / 1.06 per h |
+| snap diag | 5.44/8.78/4.86 | same | same |
+| batch2 notes F1 / signed start | 40.3 / +8.08 | 40.3 / +7.27 | 40.3 / +7.27 |
+| batch2 brands F1 / signed start | 50.8 / +4.94 | 50.8 / +3.98 | 50.8 / +3.98 |
+| DAI diff F1 / signed start / ≤2 s | 77.3 / -8.84 / 44% | 77.3 / -9.31 / 41% | 77.3 / -14.42 / 38% |
+| **DAI diff+supp** P/R/F1 (TP/FP/FN) | 81.5/75.9/78.6 (22/5/7) | 85.2/79.3/**82.1** (23/4/6) | 92.6/86.2/**89.3** (25/2/4) |
+| DAI diff+supp start signed/abs, end abs | -0.90 / 11.48, 2.47 | -0.72 / 11.47, 2.55 | -4.91 / 14.55, 7.54 |
+| DAI diff+supp ≤2 s / ≤5 s | 55% / 77% | 50% / 76% | 46% / 68% |
+
+DAI F1 per genre:
+
+| mode | label | business | comedy | health | history | interviews | news | sports | true crime |
+|---|---|---|---|---|---|---|---|---|---|
+| diff | sc-t1 | 85.7 | 50.0 | 100 | 100 | 50.0 | 75.0 | 57.1 | 100 |
+| diff | sc-pg | 85.7 | 50.0 | 100 | 100 | 50.0 | 75.0 | 57.1 | 100 |
+| diff | sc-pod | 85.7 | 50.0 | **80.0** | 100 | 50.0 | 75.0 | 66.7 | 100 |
+| diff+supp | sc-t1 | 100 | 75.0 | 80.0 | 100 | 33.3 | 100 | 44.4 | 100 |
+| diff+supp | sc-pg | 100 | 75.0 | 80.0 | 100 | **66.7** | 100 | 44.4 | 100 |
+| diff+supp | sc-pod | 100 | 75.0 | **100** | 100 | 66.7 | 100 | **75.0** | 100 |
+
+Takeaways:
+- **The pod guard passes every gate.** Under diff+supp it recovers the Radiolab
+  Earthjustice→McDonald's TP (F1 78.6 → 82.1). It improves two starts (Today
+  Explained 86 → 79, Athletic 1922 → 1918) and moves batch2 signed start toward 0
+  (brands +4.94 → +3.98). It costs one start (-1 → -5 s), and within-2 s edges
+  drop 55 → 50% because some useful inward snaps are now blocked. I recommend it
+  as part of PR #7's snap.
+- **Pod merge raises recall** (diff+supp F1 89.3: Science Vs, Athletic pre-roll
+  and Radiolab-adjacent pods found) **but fails the gates**: batch1 44.6 → 44.3,
+  the diff-mode health genre drop (that drop is Science Vs' real Chase+Zepbound
+  pod, which diff GT can't see), and edge regressions. Crime Junkie's 1110 slot
+  gets pulled to start at 1026 (-84 s), Athletic US Bank absorbs Gusto (end +91 s),
+  and promoted URL-suspect spans are loose (Science Vs -19/+9 s). It stays off. It
+  needs tighter edges on promoted suspects (an opening cue for the start, the
+  last URL or legal tail for the end) before it can ship, because edges are
+  priority #1.
+- Still not addressed: ads with no URL (Carvana, McDonald's, Verizon, underwriting
+  without a URL). Candidates: an explicit-announcement cue ("you're listening to
+  an ad"), legal-tail anchors ("fees/terms may apply"), and underwriting-chain
+  extension.
