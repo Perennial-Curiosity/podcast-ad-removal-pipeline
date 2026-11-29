@@ -297,3 +297,6 @@ def test_final_floor_recheck_restores_or_drops():
     # pre-stage span itself below every floor -> dropped, not restored
     pre3 = [(1000.0, 1017.0, "cta:x")]
     assert rp._final_floor_recheck([(1001.0, 1017.0, "cta:x")], pre3, 3600) == []
+    # within 10% of the floor (a snap one pause inward) -> kept as snapped
+    assert rp._final_floor_recheck([(3975.6, 4004.1, "cta:x")], [(3964.0, 4004.1, "cta:x")], 8211) == \
+        [(3975.6, 4004.1, "cta:x")]

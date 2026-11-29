@@ -90,6 +90,8 @@ HEATMAP_MIN_AD_LEN = 30
 # than a mid-roll host-read. Used only at episode edges.
 EDGE_MIN_AD_LEN = 15
 EDGE_MARGIN = 90.0
+# Final floor re-check tolerance (fraction of the block's floor).
+FINAL_FLOOR_TOLERANCE = 0.10
 MAX_AD_LEN = 12 * 60
 # T2-N7 guard: methods that reflect spoken ad content. A heat-map block
 # that only reaches the floor because of votes past the last transcribed
@@ -2970,7 +2972,11 @@ def _final_floor_recheck(blocks, pre_stage, duration):
     out = []
     for s, e, l in blocks:
         floor = _block_floor(s, e, l, duration)
-        if e - s >= floor - 0.05:
+        # 10% tolerance: the snap legitimately moves an edge a pause or
+        # a sentence inward; C2 is about blocks refined FAR below the
+        # floor. On Unsubscribe 286/287 the strict floor restored two
+        # short DAI blocks (14.9s, 28.5s) to worse pre-stage edges.
+        if e - s >= floor * (1.0 - FINAL_FLOOR_TOLERANCE) - 0.05:
             out.append((s, e, l))
             continue
         srcs = [(ps, pe, pl) for ps, pe, pl in pre_stage if ps < e and pe > s]
