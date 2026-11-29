@@ -1563,3 +1563,113 @@ strips, so main's BLAB number understates it.
   artifacts. Re-transcribing batch2 cleanly is the fix.
 
 90 unit tests pass.
+
+## Experiment 15b — Muse review of PR #5: fixes and repo-standard numbers (2026-11-29)
+
+Muse's review (PR #5, "DO NOT MERGE as-is") asked for repo-ground-truth
+evidence in the repo-standard format, removal of `xpromo` as a single
+method, evidence for the 15s edge floor, and a final floor re-check.
+
+### Code changes
+
+- `xpromo` removed entirely (detector, single-method entry, the 15s
+  single-method floor path, the positive test). Cross-promos stay out
+  of ad marking per T2-N7 / TESTS.md entry 58. Restore from 3aa53c7
+  only if the owner decides DAI-inserted cross-promos are ads.
+- `_final_floor_recheck` after the last snap: a block below its floor
+  (30s; 15s for an edge/underwrite block within 90s of an episode edge)
+  by more than `FINAL_FLOOR_TOLERANCE` (10%) gets its single pre-stage
+  block's edges back if that span clears a floor (keeping the
+  pre-stage label when a split relabelled an edge block), else it is
+  dropped. Without the tolerance the re-check restored two short DAI
+  blocks on Unsubscribe (14.9s, 28.5s) to worse pre-stage edges
+  (286 pre-roll end +14s; 287 slot-4 start -8.5s).
+- MKL guard: `MKL_ENABLE_INSTRUCTIONS=AVX512_E1` is set only when
+  /proc/cpuinfo has `amx_int8`; `PAD_MKL_GUARD=0` disables it.
+
+### Ground truth used
+
+- Unsubscribe 286/287 (primary): owner marks (9 + 8 ads) are on the
+  original episode clock and that audio is not available; current
+  downloads carry rotated ads. Reused the PR #7 mapping
+  (`pad-novelty/eval/owner_ab/`): the 10 host-read marks are mapped onto
+  today's download by aligning Muse's Drive transcript of the marked
+  copy with ours; the 7 owner dynamic slots use today's fills with
+  edges from word gaps. Scored with its `owner_score2.py` (17 ads).
+- Unsubscribe A/B diff slots (secondary, as PR #6/#8): 12 slots from
+  the historical A/B pair, exact on the A clock (DAI12).
+- SponsorBlock 25 episodes / 107 labels: labels are now on the box,
+  but they are anchored to Muse's copy-A transcripts, and neither the
+  copy-A audio nor the transcripts (sb_eval/transcripts, silences,
+  voice/reverb caches, ab_detect.py / ab_score.py) are on Drive or in
+  the repo. Current-feed audio has rotated ads (clock shifts), and no
+  Whisper model is cached here, so **the SB set was not run**.
+- Security Now 1101 has no owner marks (detector-regression intervals
+  only) and is not used as truth.
+- Grok sets: DAI 10-ep diff (17 ads) and DAI_full (+29 hidden ads, 46),
+  spliced batch1/batch2 (notes, brands), BLAB 48.
+
+Metric: coverage >= 50% match; median |edge err| over both edges; % of
+edges within 1s/2s; p90; signed mean start/end (pred - truth). FP =
+predicted blocks overlapping no truth ad.
+
+### Owner truth: Unsubscribe 286/287, 17 ads (repo-standard)
+
+| config | recall | FP | median | <=1s | <=2s | p90 | signed start / end |
+|---|---|---|---|---|---|---|---|
+| main (94b2bfa) | 15/17 | 4 | 5.35 | 20.0% | 30.0% | 18.7 | -3.92 / +2.37 |
+| PR #5 (defd411) | 16/17 | 5 | **3.59** | **28.1%** | **43.8%** | 20.0 | -4.63 / +4.92 |
+| PR #5, edge floor 30s | 16/17 | 5 | 4.07 | 28.1% | 40.6% | 20.2 | -4.63 / +6.59 |
+
+Host-read 10: main 10/10, median 4.68, 15% / 30%; PR #5 10/10, 3.59,
+20% / 40%. Dynamic 7: main 5/7, 7.95, 30% / 30%; PR #5 6/7, 6.39,
+41.7% / 50%.
+
+Decision rule, PR #5 vs main: median improves (5.35 -> 3.59), within 1s
+improves (20.0 -> 28.1%), recall up (+0.06). FP 4 -> 5 is +1 block
+(above the ~10% line on n = 2 episodes). The extra block is 287
+8148-8210s, which is the A/B diff slot 8179.5-8211.6s: a post-roll ad
+inserted in today's download that the owner's copy did not carry. All
+5 PR "FP" blocks (and main's 4) sit on such today-only DAI slots.
+
+Edge floor ablation (only the four block-floor sites at 30s, the
+constant's other uses unchanged): the 15s floor is better on owner
+truth (median 3.59 vs 4.07, within 2s 43.8 vs 40.6%, recall and FP
+equal). KEEP the 15s edge floor.
+
+### Unsubscribe A/B diff slots (12 slots, exact, A clock)
+
+| config | recall | median | <=1s | <=2s | p90 | signed start / end |
+|---|---|---|---|---|---|---|
+| main | 10/12 | 7.0 | 15.0% | 20.0% | 18.6 | -10.6 / +5.95 |
+| PR #5 strict re-check (92002cc) | 12/12 | 4.81 | 12.5% | 12.5% | 22.2 | -13.38 / +3.31 |
+| PR #5 (defd411, 10% tolerance) | 12/12 | 2.92 | 12.5% | 12.5% | 22.2 | -12.42 / +1.97 |
+
+On these slots PR #5's ends sit 2.1-2.8s before the slot end (speech
+side, M23) where the diff slot includes the trailing silence/fill;
+this costs within-1s here and is a truth-convention question.
+
+### Grok sets (PR #5 defd411 vs main; FP = blocks overlapping no truth)
+
+| set | main recall / FP / median / <=1s / p90 | PR #5 recall / FP / median / <=1s / p90 |
+|---|---|---|
+| DAI 17 | 0.18 / 6 / 11.81 / 0% / 30.9 | 1.00 / 10 / 2.68 / 20.6% / 25.0 |
+| DAI_full 46 | 0.22 / 0 / 4.29 / 25% / 25.5 | 0.57 / 1 / 2.85 / 26.9% / 29.0 |
+| batch1 | 0.21 / 2 / 5.34 / 20% / 19.7 | 0.38 / 3 / 5.83 / 18.5% / 41.9 |
+| batch2 notes | 0.24 / 4 / 5.06 / 8.3% / 39.9 | 0.33 / 6 / 5.07 / 14.0% / 40.6 |
+| batch2 brands | 0.36 / 8 / 5.72 / 11.1% / 45.3 | 0.41 / 7 / 5.76 / 12.9% / 43.5 |
+| BLAB 48 | 0.04 / 1 / 4.00 / 16.7% / 69.1 | 0.29 / 9 / 5.89 / 25.6% / 43.6 |
+
+Medians over different matched sets are not like-for-like; on the ads
+both match, PR #5's median is lower on 5 of 6 sets (batch1 5.50 vs
+5.34, within 1s equal). Coverage F1 unchanged from Exp 15 except batch2
+notes 40.3 -> 42.4 (TP 25, FP 18) and brands 50.8 -> 51.2 after the
+xpromo removal; V4V 1.71% / 1.11 per h; snap 5.44 / 8.78 / 4.86.
+
+### Still missing
+
+- SponsorBlock 25-ep set: copy-A audio/transcripts and Muse's
+  ab_detect.py / ab_score.py. Labels alone cannot be scored.
+- Security Now 1101 owner marks (only detector-regression intervals).
+- MKL guard confirmation on the live host (`grep -o amx_int8 /proc/cpuinfo`).
+- Owner decision on DAI-inserted cross-promos (xpromo stays removed).
