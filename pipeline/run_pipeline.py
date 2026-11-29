@@ -198,7 +198,7 @@ MUSICBED_EPISODE_MAX_SHARE = 0.30
 MUSICBED_MIN_S = 8
 MUSICBED_MAX_S = 150
 MUSICBED_EDGE_S = 8
-# Repeat-anchor edges (Experiment 18, OFF by default; PAD_BUMPER_ANCHOR=1).
+# Repeat-anchor edges (Experiment 19, OFF by default; PAD_BUMPER_ANCHOR=1).
 # Finds audio that repeats exactly: within the episode (same ad aired
 # twice) and against other episodes of the same show (show bumpers /
 # outros / "stay tuned" lines, and DAI campaigns that run across a
@@ -224,6 +224,14 @@ BUMPER_MIN_LEN_S = 2.5
 BUMPER_MAX_MOVE_S = float(os.environ.get("PAD_BUMPER_MAX_MOVE", 5.0))
 BUMPER_USE_SELF = os.environ.get("PAD_BUMPER_SELF", "0") == "1"
 BUMPER_MAX_LIBRARY = 6
+# Repeat-ad detector (Experiment 20, OFF by default; PAD_REPEAT_ADS=1):
+# audio that recurs in other episodes of the show AND has an ad cue in
+# its words becomes a block. Uses the same library as BUMPER_ANCHOR.
+REPEAT_ADS = os.environ.get("PAD_REPEAT_ADS") == "1"
+REPEAT_AD_MIN_S = float(os.environ.get("PAD_REPEAT_AD_MIN", 15.0))
+REPEAT_AD_MAX_S = 180.0
+REPEAT_AD_MIN_EPS = int(os.environ.get("PAD_REPEAT_AD_MIN_EPS", 2))
+REPEAT_AD_GAP_S = float(os.environ.get("PAD_REPEAT_AD_GAP", 4.0))
 MUSICBED_ALIGN_S = 20.0
 # Per-episode calibration: the vote is enabled only when the episode's
 # text candidates carry clearly more music than the rest of the episode
@@ -3816,9 +3824,10 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         tag="post-grow refine end")
     blocks = _extend_edge_through_leading_gap(sorted(blocks), words, nw)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
-    # Repeat-anchor edges (Experiment 18, flag off by default).
-    if BUMPER_ANCHOR:
-        blocks = _bumper_anchor_blocks(mp3_path, sorted(blocks))
+    # Repeat-anchor edges (Experiment 19, flag off by default).
+    if BUMPER_ANCHOR or REPEAT_ADS:
+        blocks = _bumper_anchor_blocks(mp3_path, sorted(blocks), words,
+                                       anchor=BUMPER_ANCHOR, repeat_ads=REPEAT_ADS)
 
     # Final length validation (M25): the same-label and brand-orphan
     # merges and the fragment growth / pod merge above can push a block past MAX_AD_LEN. Drop over-long
@@ -6153,7 +6162,7 @@ def _yamnet_model_path():
 
 
 
-# ---- Repeat-anchor edges (Experiment 18) ---------------------------------
+# ---- Repeat-anchor edges (Experiment 19) ---------------------------------
 
 def _bumper_features(audio_path):
     """(T, 48) log-mel at 5 Hz, per-episode median-normalised (float32)."""
@@ -6344,8 +6353,8 @@ def _bumper_runs(mp3_path, use_self=None):
     runs = []
     if use_self:
         t, r, lag = _bumper_best_match(Fq, Fq, True)
-        runs += _bumper_refine(Fq, Fq, _bumper_diag_runs(t, r, lag), True)
-    for p in _bumper_library(mp3_path):
+        runs += [x + (-1,) for x in _bumper_refine(Fq, Fq, _bumper_diag_runs(t, r, lag), True)]
+    for k, p in enumerate(_bumper_library(mp3_path)):
         try:
             Fc = _bumper_load(p)
         except Exception as exc:
@@ -6354,8 +6363,58 @@ def _bumper_runs(mp3_path, use_self=None):
         if len(Fc) < BUMPER_WIN * 4:
             continue
         t, r, lag = _bumper_best_match(Fq, Fc, False)
-        runs += _bumper_refine(Fq, Fc, _bumper_diag_runs(t, r, lag), False)
+        runs += [x + (k,) for x in _bumper_refine(Fq, Fc, _bumper_diag_runs(t, r, lag), False)]
     return runs
+
+
+_REPEAT_AD_URL = re.compile(r"\b[a-z0-9-]{2,}\s?(?:\.|dot)\s?(?:com|org|net|io|ai|co)\b|\bslash\b")
+
+
+def _repeat_ad_cue(text):
+    t = " " + text.lower() + " "
+    if any(c in t for c in OPEN_CUES) or any(c in t for c in _STRONG_COMMERCIAL_PHRASES):
+        return True
+    return bool(_REPEAT_AD_URL.search(t))
+
+
+def _repeat_ad_blocks(words, runs, blocks, duration=None):
+    """New blocks from audio that recurs in other episodes of the show
+    (Experiment 20, PAD_REPEAT_ADS=1). Library runs are merged into
+    segments; a segment becomes an ad block only if it is
+    REPEAT_AD_MIN_S..REPEAT_AD_MAX_S long, carries a sponsor / URL / promo
+    cue in its own words, and does not touch an existing block. Show
+    audio that recurs (theme, sign-off, 'stay tuned' line) has no cue or
+    is too short. A segment that touches a block grows that block.
+    Returns the full block list."""
+    segs = []
+    for x in sorted((r for r in runs if len(r) < 4 or r[3] >= 0), key=lambda r: r[0]):
+        src = x[3] if len(x) > 3 else 0
+        if segs and x[0] - segs[-1][1] <= REPEAT_AD_GAP_S:
+            segs[-1][1] = max(segs[-1][1], x[1])
+            segs[-1][2].add(src)
+        else:
+            segs.append([x[0], x[1], {src}])
+    blocks = [tuple(b) for b in blocks]
+    added = []
+    for s, e, srcs in segs:
+        if not (REPEAT_AD_MIN_S <= e - s <= REPEAT_AD_MAX_S) or len(srcs) < REPEAT_AD_MIN_EPS:
+            continue
+        text = " ".join(w[2] for w in words if s - 2 <= w[0] <= e + 2)
+        if not _repeat_ad_cue(text):
+            continue
+        hit = [i for i, b in enumerate(blocks) if s < b[1] + 2 and e > b[0] - 2]
+        if hit:
+            # Touches a block: grow it to cover the repeated ad copy.
+            for i in hit:
+                b = blocks[i]
+                ns, ne = min(b[0], s), max(b[1], e)
+                if (ns, ne) != (b[0], b[1]) and ne - ns <= MAX_AD_LEN:
+                    log(f"  repeat-ad: grow {b[0]:.1f}-{b[1]:.1f}s -> {ns:.1f}-{ne:.1f}s")
+                    blocks[i] = (round(ns, 2), round(ne, 2)) + tuple(b[2:])
+            continue
+        log(f"  repeat-ad: {s:.1f}-{e:.1f}s ({len(srcs)} library eps)")
+        added.append((round(s, 2), round(e, 2), "repeat-ad"))
+    return sorted(blocks + added)
 
 
 def _bumper_straddle_snap(blocks, runs, max_move=None):
@@ -6365,7 +6424,7 @@ def _bumper_straddle_snap(blocks, runs, max_move=None):
     for blk in blocks:
         s, e = blk[0], blk[1]
         ns, ne = s, e
-        for rs, re_, _c in runs:
+        for rs, re_, *_x in runs:
             L = re_ - rs
             if L <= 0:
                 continue
@@ -6389,8 +6448,8 @@ def _bumper_straddle_snap(blocks, runs, max_move=None):
     return out
 
 
-def _bumper_anchor_blocks(mp3_path, blocks):
-    if not blocks or not mp3_path or not os.path.exists(mp3_path):
+def _bumper_anchor_blocks(mp3_path, blocks, words=None, anchor=True, repeat_ads=False):
+    if not mp3_path or not os.path.exists(mp3_path):
         return blocks
     try:
         runs = _bumper_runs(mp3_path)
@@ -6398,7 +6457,11 @@ def _bumper_anchor_blocks(mp3_path, blocks):
         log(f"  bumper-anchor: unavailable ({exc!r})")
         return blocks
     log(f"  bumper-anchor: {len(runs)} repeat runs")
-    return _bumper_straddle_snap(blocks, runs)
+    if anchor:
+        blocks = _bumper_straddle_snap(blocks, runs)
+    if repeat_ads and words:
+        blocks = _repeat_ad_blocks(words, runs, blocks)
+    return blocks
 
 
 def _music_per_second(mp3_path):

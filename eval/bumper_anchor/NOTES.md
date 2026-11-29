@@ -1,4 +1,4 @@
-# Bumper-anchor notes (Experiment 18) — started 2026-11-29 12:45 CT
+# Bumper-anchor notes (Experiment 19) — started 2026-11-29 12:45 CT
 - Worktree /workspace/pad-bumper, branch grok/bumper-anchor off grok/music-bed 2046780. Scripts/results in eval_work/bumper/.
 - Baseline (mb-v3 == PR #6, flag off): DAI 77.3/100/-10.30, mean|start| 14.26 |end| 5.28, 34 edges.
 - Plan: (1) repeat-segment (self-similarity) finder on DAI A audio; (2) prevalence near GT edges; (3) oracle/realistic snap; (4) pipeline flag PAD_BUMPER_ANCHOR (off); (5) gates.

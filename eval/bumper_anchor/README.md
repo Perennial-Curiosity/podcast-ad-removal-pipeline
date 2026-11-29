@@ -1,4 +1,4 @@
-# Experiment 18 scripts (repeat-anchor edges)
+# Experiment 19 scripts (repeat-anchor edges)
 
 Research scripts as run on the Grok box; paths are hard-coded to
 `/workspace/podcast-ad-removal-pipeline/eval_work/{real_audio_gt/dai,bumper}`

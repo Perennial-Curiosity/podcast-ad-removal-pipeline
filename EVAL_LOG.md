@@ -1652,7 +1652,7 @@ no gate regressions. Kept behind `PAD_MUSICBED_VOTE=1` (default off).
 Music beds do not help the #1 goal (boundaries) and need more real
 ground truth (more DAI shows) before turning on.
 
-## Experiment 18 — repeat-anchor edges from show bumpers and repeated ads (2026-11-29, flag OFF)
+## Experiment 19 — repeat-anchor edges from show bumpers and repeated ads (2026-11-29, flag OFF)
 
 Question (from Exp 16): show break music plays across DAI slot edges,
 so music on/off only matches 3% of ad starts. Does audio that repeats
