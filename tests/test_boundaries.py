@@ -275,3 +275,17 @@ def test_later_underwrite_cue_does_not_trim_earlier_brand():
     (ns, ne, _), = rp._snap_block_edges(words, nw, [], [(s, e, "url:petivity")], [])
     assert ns <= first[2][0] + 1.0, (ns, cue_t, s)
     assert ns < cue_t - 20.0, (ns, cue_t)
+
+
+def test_final_floor_recheck_restores_or_drops():
+    import run_pipeline as rp
+    pre = [(100.0, 160.0, "cta:acme"), (400.0, 410.0, "cta:x"), (420.0, 425.0, "cta:x")]
+    # snapped below the 30s floor -> pre-stage edges back
+    out = rp._final_floor_recheck([(120.0, 140.0, "cta:acme")], pre, 3600)
+    assert out == [(100.0, 160.0, "cta:acme")]
+    # above the floor -> untouched
+    assert rp._final_floor_recheck([(110.0, 150.0, "cta:acme")], pre, 3600) == [(110.0, 150.0, "cta:acme")]
+    # two pre-stage sources (a merge then shrink) -> dropped
+    assert rp._final_floor_recheck([(405.0, 422.0, "cta:x")], pre, 3600) == []
+    # an edge block keeps the 15s edge floor at the episode start
+    assert rp._final_floor_recheck([(2.0, 20.0, "edge/underwrite:edge-ad")], [], 3600) == [(2.0, 20.0, "edge/underwrite:edge-ad")]

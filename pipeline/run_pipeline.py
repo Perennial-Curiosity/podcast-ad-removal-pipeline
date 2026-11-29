@@ -52,7 +52,24 @@ import traceback
 # repeatable. Capping MKL at AVX-512 VNNI fixes it at no measurable cost
 # and is a no-op on CPUs without AMX. Must be set before ctranslate2
 # loads MKL; an explicit user setting wins.
-os.environ.setdefault("MKL_ENABLE_INSTRUCTIONS", "AVX512_E1")
+# Muse review of PR #5: only touch MKL on CPUs that actually expose
+# AMX int8 (Linux /proc/cpuinfo flag), so the process-wide setting is
+# a guaranteed no-op elsewhere; PAD_MKL_GUARD=0 disables it outright.
+
+
+def _cpu_has_amx_int8():
+    try:
+        with open("/proc/cpuinfo") as _f:
+            for _line in _f:
+                if _line.startswith("flags"):
+                    return " amx_int8" in _line
+    except OSError:
+        pass
+    return False
+
+
+if os.environ.get("PAD_MKL_GUARD", "1") != "0" and _cpu_has_amx_int8():
+    os.environ.setdefault("MKL_ENABLE_INSTRUCTIONS", "AVX512_E1")
 import urllib.request
 from html import unescape
 
@@ -2939,6 +2956,37 @@ def _extend_blocks_to_edge_candidates(blocks, candidates, words):
 
 
 
+
+def _block_floor(s, e, l, duration):
+    """Length floor for a finished block (C2 / final re-check)."""
+    methods = set(str(l).split(":", 1)[0].split("/")) if ":" in str(l) else set()
+    if duration >= 180 and methods & {"edge", "underwrite"} and \
+            (s <= EDGE_MARGIN or e >= duration - EDGE_MARGIN):
+        return EDGE_MIN_AD_LEN
+    return HEATMAP_MIN_AD_LEN
+
+
+def _final_floor_recheck(blocks, pre_stage, duration):
+    out = []
+    for s, e, l in blocks:
+        floor = _block_floor(s, e, l, duration)
+        if e - s >= floor - 0.05:
+            out.append((s, e, l))
+            continue
+        srcs = [(ps, pe, pl) for ps, pe, pl in pre_stage if ps < e and pe > s]
+        if len(srcs) == 1 and srcs[0][1] - srcs[0][0] > e - s:
+            ps, pe, _ = srcs[0]
+            # Do not restore over a neighbouring final block.
+            lo = max([be for bs, be, _ in blocks if be <= s] + [ps])
+            hi = min([bs for bs, be, _ in blocks if bs >= e] + [pe])
+            log(f"  final floor '{l}': {s:.1f}s-{e:.1f}s below {floor:.0f}s; "
+                f"restoring pre-stage edges {lo:.1f}s-{hi:.1f}s")
+            out.append((lo, hi, l))
+        else:
+            log(f"  final floor '{l}': {s:.1f}s-{e:.1f}s below {floor:.0f}s; "
+                f"dropped ({len(srcs)} pre-stage sources)")
+    return out
+
 def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
                      own_domains=None, candidates_out=None, own_identity=None,
                      audio_duration=None):
@@ -3074,7 +3122,6 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     candidates.extend([(s, e, l, 'history-preroll') for s, e, l in _method_history_preroll(words)])
     candidates.extend([(s, e, l, 'underwrite') for s, e, l in _method_underwrite(words, silences)])
     candidates.extend([(s, e, l, 'edge') for s, e, l in _method_edge_adlike(words, silences)])
-    candidates.extend([(s, e, l, 'xpromo') for s, e, l in _method_cross_promo(words, silences)])
     if WORDLESS_VOTE:
         candidates.extend([(s, e, l, 'wordless') for s, e, l in _method_wordless_gap(words, silences, mp3_path)])
 
@@ -3347,17 +3394,14 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     # segment must corroborate another method's vote in the heat map
     # to mark. Removing it cut false blocks 67 -> 45 on the 25-episode
     # SB eval at a cost of 1 matched label.
-    _single_methods = ('cta', 'cluster', 'brand', 'chapter', 'xpromo')
+    _single_methods = ('cta', 'cluster', 'brand', 'chapter')
     # Indices of blocks whose start the same-label merge moved (2026-11-09,
     # brand-orphan test): the orphan pass below must not double-extend them.
     _merge_extended = set()
     for s, e, label, method in candidates:
         if method in _single_methods:
             dur = e - s
-            # Cross-promos are short DAI reads (often 15-35s) and
-            # would be dropped by the 45s single-method floor.
-            _min = EDGE_MIN_AD_LEN if method == 'xpromo' else MIN_AD_LEN
-            if not (_min - 0.6 <= dur <= MAX_AD_LEN):
+            if not (MIN_AD_LEN <= dur <= MAX_AD_LEN):
                 continue
             # Single-method cluster blocks need a spoken URL for that
             # sponsor nearby (2026-10-28): dense mentions alone can be
@@ -3739,6 +3783,7 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     # Runs last inside detect_ad_blocks so sharpness is scored on the
     # snapped edges. Later process_episode steps (xep corroboration,
     # dynamic slots, split rescue) may still move edges afterwards.
+    _pre_stage = sorted(blocks)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
     # Grow a confirmed URL/CTA fragment out to the full read, join
     # multi-brand pods (including gaps up to 180s when the in-between
@@ -3762,6 +3807,14 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         tag="post-grow refine end")
     blocks = _extend_edge_through_leading_gap(sorted(blocks), words, nw)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
+    # Final floor re-check (C2 for the stages above; Muse review of
+    # PR #5): snap / grow / split / refine can move edges inward, and
+    # _snap_block_edges has no floor of its own. A block that ends up
+    # below its floor (HEATMAP_MIN_AD_LEN; EDGE_MIN_AD_LEN for an
+    # edge/underwrite block at the episode edges) and shorter than the
+    # pre-stage block it came from gets that block's edges back, as C2
+    # does; with no single pre-stage source it is dropped.
+    blocks = _final_floor_recheck(sorted(blocks), _pre_stage, duration)
 
     # Final length validation (M25): the same-label and brand-orphan
     # merges and the fragment growth / pod merge above can push a block past MAX_AD_LEN. Drop over-long
@@ -5998,69 +6051,6 @@ def _phrase_hits(words, nw, phrases):
                 out.append((words[i][0], words[i + n - 1][1], i))
                 break
     return out
-
-
-def _method_cross_promo(words, silences):
-    """Network / show cross-promos that have no URL or promo code.
-
-    Produced reads often name another show ('the X podcast from Y')
-    and close with 'listen now'. Either phrase alone is common in
-    show talk ('continue to listen now two days a week', 'best
-    podcast from West Virginia'); both within 30s is the ad. Short
-    mid-roll DAI spots (15-35s) are allowed as a high-precision
-    single method.
-    """
-    if not words:
-        return []
-    nw = norm_words(words)
-    listens = _phrase_hits(words, nw, (("listen", "now"),))
-    pods = _phrase_hits(words, nw, (("podcast", "from"),))
-    if not listens or not pods:
-        return []
-    sents = _sentence_spans(words, nw)
-    results = []
-    used = set()
-    for ls, le, li in listens:
-        if _v4vish_near(nw, li):
-            continue
-        best = None
-        for ps, pe, pi in pods:
-            if abs(ls - ps) <= 30.0:
-                if best is None or abs(ps - ls) < abs(best[0] - ls):
-                    best = (ps, pe, pi)
-        if best is None:
-            continue
-        start = min(ls, best[0])
-        end = max(le, best[1])
-        window_lo = start - 20.0
-        cue_i = None
-        for i, z in enumerate(sents):
-            if z[0] <= start <= z[1] + 0.05:
-                cue_i = i
-                break
-        if cue_i is not None:
-            ns = sents[cue_i][0]
-            prev_start = sents[cue_i][0]
-            for z in reversed(sents[:cue_i]):
-                if z[0] < window_lo - 1.0:
-                    break
-                # Stop at a splice/pause so show talk just before the
-                # spot is not pulled in.
-                if prev_start - z[1] >= 0.8:
-                    break
-                if _span_has_host_boundary(z[2]) or _span_has_shift(z[2]):
-                    break
-                ns = z[0]
-                prev_start = z[0]
-            start = ns
-        if end - start < EDGE_MIN_AD_LEN - 0.6:
-            continue
-        key = (round(start, 1), round(end, 1))
-        if key in used:
-            continue
-        used.add(key)
-        results.append((start, end, "cross-promo"))
-    return results
 
 
 def _v4vish_near(nw, i, radius=40):

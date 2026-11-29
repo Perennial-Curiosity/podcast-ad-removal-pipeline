@@ -990,26 +990,6 @@ def test_run_on_sentence_does_not_mark_show_talk_before_sponsored_cue():
             assert "edge" not in methods, (blocks, cue_t)
 
 
-def test_cross_promo_listen_now_and_podcast_from():
-    """A URL-less 'podcast from X ... listen now' read must be marked."""
-    pre = _unique(80, 0.0, "pre")
-    read = _mk(
-        "What's driving the markets this week? What's on investors minds as they look ahead. "
-        "Find out on the markets podcast from Goldman Sachs. "
-        "A breakdown of market moves and macro signals in 10 minutes or less. "
-        "The markets podcast from Goldman Sachs. Listen now.",
-        pre[-1][1] + 1.0,
-    )
-    pad = _unique(300, read[-1][1] + 2.0, "pad")
-    words = pre + read + pad
-    assert words[-1][1] > 180
-    blocks, _ = rp.detect_ad_blocks(words, sponsors=[], silences=[])
-    gs, ge = read[0][0], read[-1][1]
-    dur = ge - gs
-    best = max((max(0.0, min(e, ge) - max(s, gs)) for s, e, *_ in blocks), default=0.0)
-    assert best / dur >= 0.5, (blocks, best, dur)
-
-
 def test_listen_now_alone_is_not_an_ad():
     """'continue to listen now two days a week' is show talk, not a CTA."""
     pre = _unique(80, 0.0, "pre")
