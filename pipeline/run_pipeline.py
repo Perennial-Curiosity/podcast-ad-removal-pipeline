@@ -191,8 +191,11 @@ WORDLESS_VOTE = os.environ.get("PAD_WORDLESS_VOTE") == "1"
 # clearly more musical than the rest. Neutral on real DAI audio;
 # small gains on spliced batches (see EVAL_LOG Experiment 16). Needs
 # ai_edge_litert (or tflite_runtime) and the model at PAD_YAMNET_MODEL
-# or ~/.cache/podcast-ad-removal/yamnet.tflite; otherwise a no-op.
+# or ~/.cache/podcast-ad-removal/yamnet.tflite (fetch it with
+# pipeline/fetch_yamnet.py, SHA-256 checked); otherwise it logs once and
+# is a no-op.
 MUSICBED_VOTE = os.environ.get("PAD_MUSICBED_VOTE") == "1"
+MUSICBED_THREADS = int(os.environ.get("PAD_MUSICBED_THREADS") or 2)
 MUSICBED_THRESH = 0.3
 MUSICBED_EPISODE_MAX_SHARE = 0.30
 MUSICBED_MIN_S = 8
@@ -6127,6 +6130,10 @@ def _music_per_second(mp3_path):
     """Per-second max YAMNet score over music classes, or None."""
     path = _yamnet_model_path()
     if not path:
+        if not _YAMNET.get("warned"):
+            _YAMNET["warned"] = True
+            log("  music-bed: PAD_MUSICBED_VOTE=1 but no YAMNet model "
+                "(run pipeline/fetch_yamnet.py or set PAD_YAMNET_MODEL); vote off")
         return None
     try:
         import numpy as np
@@ -6135,7 +6142,7 @@ def _music_per_second(mp3_path):
                 from ai_edge_litert.interpreter import Interpreter
             except ImportError:
                 from tflite_runtime.interpreter import Interpreter
-            it = Interpreter(path, num_threads=2)
+            it = Interpreter(path, num_threads=MUSICBED_THREADS)
             it.allocate_tensors()
             _YAMNET["interp"] = it
             _YAMNET["in"] = it.get_input_details()[0]["index"]
