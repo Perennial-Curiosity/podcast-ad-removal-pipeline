@@ -289,3 +289,11 @@ def test_final_floor_recheck_restores_or_drops():
     assert rp._final_floor_recheck([(405.0, 422.0, "cta:x")], pre, 3600) == []
     # an edge block keeps the 15s edge floor at the episode start
     assert rp._final_floor_recheck([(2.0, 20.0, "edge/underwrite:edge-ad")], [], 3600) == [(2.0, 20.0, "edge/underwrite:edge-ad")]
+    # a split relabelled an end-of-episode edge block: restore it under
+    # its own edge label (synth-002 batch1, 4130-4147s)
+    pre2 = [(4130.0, 4147.0, "edge/reverb:edge-ad")]
+    assert rp._final_floor_recheck([(4130.3, 4147.0, "cta/reverb/url:os")], pre2, 4205.9) == \
+        [(4130.0, 4147.0, "edge/reverb:edge-ad")]
+    # pre-stage span itself below every floor -> dropped, not restored
+    pre3 = [(1000.0, 1017.0, "cta:x")]
+    assert rp._final_floor_recheck([(1001.0, 1017.0, "cta:x")], pre3, 3600) == []

@@ -2975,13 +2975,23 @@ def _final_floor_recheck(blocks, pre_stage, duration):
             continue
         srcs = [(ps, pe, pl) for ps, pe, pl in pre_stage if ps < e and pe > s]
         if len(srcs) == 1 and srcs[0][1] - srcs[0][0] > e - s:
-            ps, pe, _ = srcs[0]
+            ps, pe, pl = srcs[0]
             # Do not restore over a neighbouring final block.
             lo = max([be for bs, be, _ in blocks if be <= s] + [ps])
             hi = min([bs for bs, be, _ in blocks if bs >= e] + [pe])
-            log(f"  final floor '{l}': {s:.1f}s-{e:.1f}s below {floor:.0f}s; "
-                f"restoring pre-stage edges {lo:.1f}s-{hi:.1f}s")
-            out.append((lo, hi, l))
+            # The restored span must clear a floor itself. A split or
+            # merge can relabel an edge block (losing the edge/underwrite
+            # method that earned the lower floor); restore its own label
+            # then, so the title says why it was kept.
+            for lab in (l, pl):
+                if hi - lo >= _block_floor(lo, hi, lab, duration) - 0.05:
+                    log(f"  final floor '{l}': {s:.1f}s-{e:.1f}s below {floor:.0f}s; "
+                        f"restoring pre-stage edges {lo:.1f}s-{hi:.1f}s as '{lab}'")
+                    out.append((lo, hi, lab))
+                    break
+            else:
+                log(f"  final floor '{l}': {s:.1f}s-{e:.1f}s below {floor:.0f}s; "
+                    f"dropped (pre-stage span {lo:.1f}s-{hi:.1f}s also below floor)")
         else:
             log(f"  final floor '{l}': {s:.1f}s-{e:.1f}s below {floor:.0f}s; "
                 f"dropped ({len(srcs)} pre-stage sources)")
