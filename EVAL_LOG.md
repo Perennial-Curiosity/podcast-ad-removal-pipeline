@@ -2165,3 +2165,101 @@ Takeaways:
   *between* two ads in the pod. That is the known failure mode of change-point
   snapping inside pods. The edge gains remain: |end| 2.99 → 2.47, within-2 s
   43 → 55% (snap+trim).
+
+## Experiment 20 — repeat-ad detector: ad copy that recurs across a show's episodes (2026-11-29, flag OFF)
+
+Question: Exp 19 showed most exact cross-episode repeats near ad edges
+are *ad copy* (one DAI campaign served to many episodes of a show). Can
+those repeats find whole missed breaks? Same features, library and
+runs as Exp 19 (`_bumper_runs`, library only). `PAD_REPEAT_ADS=1`
+(default off; independent of `PAD_BUMPER_ANCHOR`).
+
+Rule (`_repeat_ad_blocks`, after the final snap / anchor): merge library
+repeat runs with gaps ≤ 4 s into segments. A segment counts as ad copy
+only if all of the following hold:
+- It is 15–180 s long.
+- It is shared by ≥ 2 library episodes.
+- Its own words (±2 s) carry a sponsor / promo / URL cue (`OPEN_CUES`,
+  `_STRONG_COMMERCIAL_PHRASES`, "x dot com", "slash").
+
+If such a segment touches a block, that block grows to cover it (capped
+at `MAX_AD_LEN`). Otherwise the segment becomes a new `repeat-ad` block.
+Within-episode repeats never count.
+
+### Separating ad copy from recurring show audio (DAI, diff+supp GT, 6-episode library)
+
+- Share of ad time that recurs in the library: 20–64% per show (Prof G
+  0%). Share of non-ad time: 0–4%, except the Daily Show at 29%, where
+  ~370 s of show segments and its "You're listening to Comedy Central"
+  intro recur across episodes.
+- The cue requirement removes all of that show audio: Daily Show 60–91,
+  106–476, 1866–1879, 1959–1984; Radiolab 106–125 and 1485–1509
+  ("Leadership support…" credits); Athletic 149–159 and 1875–1923
+  sign-off. None of these has a sponsor/URL cue, and most are under 15 s.
+- V4V hosts (library = the other raw episodes of the same show): 0 new
+  blocks. With a single library episode, a No Agenda show promo
+  (9725–9743, has "dot com") would fire. The ≥ 2-episode rule stops it.
+
+### Targets (missed breaks under diff+supp)
+
+| break | recurs in library | result |
+|---|---|---|
+| Science Vs 134–259 (Chase + Zepbound) | 100% (126–269, 6 eps) | **found**, 126.4–268.6 (edges −7.6 / +9.6 s) |
+| Radiolab 891–1064 (BetterHelp + Odoo …) | 43% (887–966, 3 eps) | **found**: block 966–996 grows to 887–996 (end still −68 s) |
+| Athletic 1368–1482 | 29% (1449–1489) | new block 1449–1489 covers 33 s of 114 → FP, still a miss |
+| Athletic 0–120 (Dell + Apollo) | 17% | already split-detected; no change |
+| Daily Show Carvana 0–32 | 0% | not repeated, miss |
+| Daily Show McDonald's 1913–1931 | 11% | not repeated, miss |
+
+### DAI (offline on ba-v2 predictions; confirmed by gate run below)
+
+| GT mode | variant | cov F1 | P / R | TP/FP/FN | signed start | abs start / end | ≤ 2 s |
+|---|---|---|---|---|---|---|---|
+| diff+supp | Exp 19 (ba-v2) | 82.1 | 85.2 / 79.3 | 23/4/6 | −2.09 | 12.74 / 2.99 | 43% |
+| diff+supp | + repeat ads | **86.2** | 86.2 / **86.2** | 25/4/4 | −2.38 | 12.19 / 5.84 | 40% |
+| diff | Exp 19 (ba-v2) | 77.3 | 63.0 / 100 | 17/10/0 | −10.18 | 13.83 / 5.14 | 38% |
+| diff | + repeat ads | 73.9 | 58.6 / 100 | 17/12/0 | −10.18 | 13.83 / 5.14 | 38% |
+
+Per genre, cov F1 diff+supp: health 80 → 100, interviews 67 → 100,
+sports 44 → 40 (the Athletic 1449 partial), others unchanged. In diff
+mode: health 100 → 80 (Science Vs 126–269 is a real ad, but it is
+invisible to the diff key, so it scores as an FP), sports 57 → 50.
+
+### Gates (run `ra-v1`: `PAD_BUMPER_ANCHOR=1 PAD_REPEAT_ADS=1`, base = Exp 19 ba-v2)
+
+| gate | base (ba-v2) | ra-v1 | verdict |
+|---|---|---|---|
+| batch1 notes F1 | 44.6 (27/23/44) | 44.6 | pass (no change) |
+| BLAB 48 | 39.2 | 39.2 | pass (no audio → no-op) |
+| V4V clean FP | 1.71%, 1.11/h | 1.71%, 1.11/h | **pass, 0 new blocks** |
+| snap diagnostic | 5.44/8.78/4.86 | same | pass (no-op) |
+| DAI diff+supp (primary) | 82.1 (23/4/6), R 79.3 | **86.2 (25/4/4), R 86.2** | better; sports 44 → 40 |
+| DAI diff | 77.3 (17/10/0) | 73.9 (17/12/0) | **fails**: health 100 → 80 (GT-blind real ad), sports 57 → 50 |
+| batch2 notes / brands | 40.3 / 50.8 +4.65 | 40.3 / 50.8 +4.65 | pass (no change) |
+
+Not shippable as-is because of the sports drop (the Athletic 1449–1489
+partial block) and the drop in diff mode. The flag stays off. Diff
+mode loses one point for a real ad it cannot see (Science Vs).
+
+### Cost
+
+No extra audio work beyond Exp 19: it reuses the same runs. The cost is
+CPU ≈ 15 CPU-s per audio hour with a 6-episode library (decode 5.8,
+features 0.8, ≈ 1.3 per library episode), and storage of ≈ 3.5 MB per
+audio hour per library episode as float32 (≈ 0.9 MB int8). A 6-episode
+library of 1-hour shows is ≈ 21 MB per show (≈ 5 MB int8).
+
+### Verdict / next
+
+On the honest key (diff+supp) it is a recall gain on real missed breaks
+in two genres, with no new false positives on ad-free shows. The
+weaknesses:
+- Edges come from the repeat runs, not text (end error 2.99 → 5.84 s).
+- Partial repeats (Athletic 1449) create short false blocks.
+
+Next:
+1. Snap repeat-ad edges with the Exp 17 sound-change / pause snap.
+2. Require a segment to cover ≥ 60% of its cue-bearing sentence span, or
+   grow it to the text block, to fix partials like Athletic.
+3. Test with larger libraries (the app will have many episodes).
+4. Port the matching to a ±60 s / hash scheme for phones.
