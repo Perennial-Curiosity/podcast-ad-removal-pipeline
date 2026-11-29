@@ -198,6 +198,30 @@ MUSICBED_EPISODE_MAX_SHARE = 0.30
 MUSICBED_MIN_S = 8
 MUSICBED_MAX_S = 150
 MUSICBED_EDGE_S = 8
+# Repeat-anchor edges (Experiment 18, OFF by default; PAD_BUMPER_ANCHOR=1).
+# Finds audio that repeats exactly: within the episode (same ad aired
+# twice) and against other episodes of the same show (show bumpers /
+# outros / "stay tuned" lines, and DAI campaigns that run across a
+# show's episodes). Log-mel 48 bands at 5 Hz, 3 s z-normalised windows,
+# diagonal (constant-lag) runs, edges refined at 0.2 s. A run that
+# straddles a block edge moves that edge: mostly inside the block ->
+# ad copy, extend to cover it; mostly outside -> show audio, trim to
+# exclude it. Never moves an edge more than BUMPER_MAX_MOVE_S and never
+# creates or drops a block. Other episodes come from PAD_BUMPER_LIBRARY
+# (a per-show dir of .npz features or audio) or PAD_BUMPER_LIBRARY_MAP
+# (JSON {audio path or basename: [paths]}); PAD_BUMPER_LIBRARY_WRITE=1
+# saves this episode's features into the library dir for later ones.
+BUMPER_ANCHOR = os.environ.get("PAD_BUMPER_ANCHOR") == "1"
+BUMPER_SR = 8000
+BUMPER_HOP = 0.2
+BUMPER_WIN = 15
+BUMPER_MIN_LAG_S = 8.0
+BUMPER_WIN_THR = 0.80
+BUMPER_FRAME_THR = 0.45
+BUMPER_MIN_C = 0.60
+BUMPER_MIN_LEN_S = 2.5
+BUMPER_MAX_MOVE_S = 20.0
+BUMPER_MAX_LIBRARY = 6
 MUSICBED_ALIGN_S = 20.0
 # Per-episode calibration: the vote is enabled only when the episode's
 # text candidates carry clearly more music than the rest of the episode
@@ -3790,6 +3814,9 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         tag="post-grow refine end")
     blocks = _extend_edge_through_leading_gap(sorted(blocks), words, nw)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
+    # Repeat-anchor edges (Experiment 18, flag off by default).
+    if BUMPER_ANCHOR:
+        blocks = _bumper_anchor_blocks(mp3_path, sorted(blocks))
 
     # Final length validation (M25): the same-label and brand-orphan
     # merges and the fragment growth / pod merge above can push a block past MAX_AD_LEN. Drop over-long
@@ -6121,6 +6148,252 @@ def _yamnet_model_path():
     p = os.environ.get("PAD_YAMNET_MODEL") or os.path.join(
         os.path.expanduser("~"), ".cache", "podcast-ad-removal", "yamnet.tflite")
     return p if os.path.exists(p) else None
+
+
+
+# ---- Repeat-anchor edges (Experiment 18) ---------------------------------
+
+def _bumper_features(audio_path):
+    """(T, 48) log-mel at 5 Hz, per-episode median-normalised (float32)."""
+    import numpy as np
+    x = _load_wav_f32(audio_path, sr=BUMPER_SR)
+    n_fft, hop = 256, int(BUMPER_SR * BUMPER_HOP / 4)
+    if len(x) < n_fft * 8:
+        return np.zeros((0, 48), np.float32)
+    mel = lambda f: 2595 * np.log10(1 + f / 700)
+    imel = lambda m: 700 * (10 ** (m / 2595) - 1)
+    pts = imel(np.linspace(mel(100), mel(3800), 50))
+    bins = np.fft.rfftfreq(n_fft, 1 / BUMPER_SR)
+    fb = np.zeros((48, len(bins)), np.float32)
+    for i in range(48):
+        l, c, r = pts[i:i + 3]
+        fb[i] = np.clip(np.minimum((bins - l) / (c - l), (r - bins) / (r - c)), 0, None)
+    n = 1 + (len(x) - n_fft) // hop
+    w = np.hanning(n_fft).astype(np.float32)
+    out = []
+    for s0 in range(0, n, 20000):
+        k = np.arange(s0, min(n, s0 + 20000))
+        fr = x[k[:, None] * hop + np.arange(n_fft)[None, :]] * w
+        out.append((np.abs(np.fft.rfft(fr, axis=1)) ** 2) @ fb.T)
+    M = np.concatenate(out)
+    M = M[: (len(M) // 4) * 4].reshape(-1, 4, 48).mean(1)
+    L = np.log(M + 1e-7)
+    return (L - np.median(L, axis=0, keepdims=True)).astype(np.float32)
+
+
+def _bumper_windows(F, step):
+    import numpy as np
+    T = len(F) - BUMPER_WIN + 1
+    if T <= 0:
+        return (np.zeros(0, int), np.zeros((0, F.shape[1] * BUMPER_WIN), np.float32),
+                np.zeros(0), np.zeros(0))
+    starts = np.arange(0, T, step)
+    V = np.stack([F[s:s + BUMPER_WIN].ravel() for s in starts])
+    energy = V.mean(1)
+    V = V - V.mean(1, keepdims=True)
+    sd = np.linalg.norm(V, axis=1)
+    V = V / np.maximum(sd, 1e-6)[:, None]
+    return starts, V.astype(np.float32), energy, sd
+
+
+def _bumper_best_match(Fq, Fc, same):
+    """Best window match (corr, lag s) of every 0.4 s query window."""
+    import numpy as np
+    cs, C, ce, csd = _bumper_windows(Fc, 1)
+    qs, Q, qe, qsd = _bumper_windows(Fq, 2)
+    if len(cs) == 0 or len(qs) == 0:
+        return np.zeros(0), np.zeros(0), np.zeros(0)
+    C = C * ((ce > np.percentile(ce, 5) + 1.5) & (csd > 1.0))[:, None]
+    lag = int(BUMPER_MIN_LAG_S / BUMPER_HOP)
+    r = np.zeros(len(qs), np.float32)
+    arg = np.zeros(len(qs))
+    for b in range(0, len(qs), 1024):
+        S = Q[b:b + 1024] @ C.T
+        if same:
+            for j, qi in enumerate(qs[b:b + 1024]):
+                S[j, max(0, qi - lag):qi + lag] = -1
+        k = S.argmax(1)
+        r[b:b + 1024] = S[np.arange(len(k)), k]
+        arg[b:b + 1024] = cs[k] * BUMPER_HOP
+    r[~((qe > np.percentile(qe, 5) + 1.5) & (qsd > 1.0))] = 0
+    t = qs * BUMPER_HOP
+    return t, r, arg - t
+
+
+def _bumper_diag_runs(t, r, lag, tol=0.45, min_q=3):
+    out, cur = [], []
+    for i in range(len(t)):
+        ok = r[i] >= BUMPER_WIN_THR
+        if ok and cur and abs(lag[i] - lag[cur[-1]]) <= tol and i - cur[-1] <= 2:
+            cur.append(i)
+            continue
+        if len(cur) >= min_q:
+            out.append(cur)
+        cur = [i] if ok else []
+    if len(cur) >= min_q:
+        out.append(cur)
+    import numpy as np
+    return [dict(s=float(t[c[0]]), e=float(t[c[-1]] + BUMPER_WIN * BUMPER_HOP),
+                 lag=float(np.median(lag[c]))) for c in out]
+
+
+def _bumper_refine(Fq, Fc, rs, same, merge_gap=6.0, lag_tol=0.6):
+    """Merge same-lag runs; re-find edges from 0.2 s frame correlation."""
+    import numpy as np
+    merged = []
+    for x in sorted(rs, key=lambda x: x['s']):
+        for m in merged:
+            if (abs(m['lag'] - x['lag']) <= lag_tol and x['s'] - m['e'] <= merge_gap
+                    and x['e'] >= m['s'] - merge_gap):
+                m['s'] = min(m['s'], x['s'])
+                m['e'] = max(m['e'], x['e'])
+                break
+        else:
+            merged.append(dict(x))
+
+    def z(F):
+        G = F - F.mean(1, keepdims=True)
+        return G / np.maximum(np.linalg.norm(G, axis=1, keepdims=True), 1e-6)
+    Zq, Zc = z(Fq), z(Fc)
+    H = BUMPER_HOP
+    out = []
+    for m in merged:
+        L0 = int(round(m['lag'] / H))
+        i0, i1 = int(m['s'] / H), min(len(Zq), int(m['e'] / H))
+        best = None
+        for L in range(L0 - 2, L0 + 3):
+            if i0 + L < 0 or i1 + L > len(Zc) or i1 <= i0:
+                continue
+            c = float((Zq[i0:i1] * Zc[i0 + L:i1 + L]).sum(1).mean())
+            if best is None or c > best[0]:
+                best = (c, L)
+        if best is None:
+            continue
+        L = best[1]
+        if same and abs(L) * H < BUMPER_MIN_LAG_S:
+            continue
+        lo, hi = max(0, -L), min(len(Zq), len(Zc) - L)
+        c = np.full(len(Zq), -1.0, np.float32)
+        c[lo:hi] = (Zq[lo:hi] * Zc[lo + L:hi + L]).sum(1)
+        cs = np.convolve(c, np.ones(5) / 5, mode='same')
+        i1 = min(len(cs) - 1, i1)
+        if i1 < i0:
+            continue
+        core = i0 + int(np.argmax(cs[i0:i1 + 1]))
+        if cs[core] < BUMPER_FRAME_THR:
+            continue
+
+        def ext(i, d):
+            miss, j = 0, i
+            while 0 <= j + d < len(cs) and miss <= 3:
+                j += d
+                if cs[j] >= BUMPER_FRAME_THR:
+                    i, miss = j, 0
+                else:
+                    miss += 1
+            return i
+        a, b = ext(core, -1), ext(core, +1)
+        cm = float(cs[a:b + 1].mean())
+        if cm >= BUMPER_MIN_C and (b + 1 - a) * H >= BUMPER_MIN_LEN_S:
+            out.append((a * H, (b + 1) * H, cm))
+    return out
+
+
+def _bumper_library(mp3_path):
+    import glob
+    import json as _json
+    paths = []
+    mp = os.environ.get("PAD_BUMPER_LIBRARY_MAP")
+    if mp and os.path.exists(mp):
+        try:
+            m = _json.load(open(mp))
+            paths = m.get(mp3_path) or m.get(os.path.basename(mp3_path)) or []
+        except Exception as exc:
+            log(f"  bumper-anchor: bad library map ({exc!r})")
+    d = os.environ.get("PAD_BUMPER_LIBRARY")
+    if not paths and d and os.path.isdir(d):
+        me = os.path.splitext(os.path.basename(mp3_path))[0]
+        paths = sorted(p for p in glob.glob(os.path.join(d, "*"))
+                       if os.path.splitext(os.path.basename(p))[0] != me
+                       and p.lower().endswith((".npz", ".mp3", ".m4a", ".wav", ".ogg", ".opus")))
+    return [p for p in paths if os.path.exists(p)][:BUMPER_MAX_LIBRARY]
+
+
+def _bumper_load(p):
+    import numpy as np
+    if p.endswith(".npz"):
+        return np.load(p)["F"]
+    return _bumper_features(p)
+
+
+def _bumper_runs(mp3_path):
+    """Repeat runs [(s, e, corr)] in this episode (self + show library)."""
+    import numpy as np
+    Fq = _bumper_features(mp3_path)
+    if len(Fq) < BUMPER_WIN * 4:
+        return []
+    d = os.environ.get("PAD_BUMPER_LIBRARY")
+    if os.environ.get("PAD_BUMPER_LIBRARY_WRITE") == "1" and d:
+        os.makedirs(d, exist_ok=True)
+        np.savez_compressed(os.path.join(
+            d, os.path.splitext(os.path.basename(mp3_path))[0] + ".npz"), F=Fq)
+    runs = []
+    t, r, lag = _bumper_best_match(Fq, Fq, True)
+    runs += _bumper_refine(Fq, Fq, _bumper_diag_runs(t, r, lag), True)
+    for p in _bumper_library(mp3_path):
+        try:
+            Fc = _bumper_load(p)
+        except Exception as exc:
+            log(f"  bumper-anchor: skip {p} ({exc!r})")
+            continue
+        if len(Fc) < BUMPER_WIN * 4:
+            continue
+        t, r, lag = _bumper_best_match(Fq, Fc, False)
+        runs += _bumper_refine(Fq, Fc, _bumper_diag_runs(t, r, lag), False)
+    return runs
+
+
+def _bumper_straddle_snap(blocks, runs, max_move=None):
+    """Move block edges that sit inside a repeat run (see BUMPER_ANCHOR)."""
+    W = BUMPER_MAX_MOVE_S if max_move is None else max_move
+    out = []
+    for blk in blocks:
+        s, e = blk[0], blk[1]
+        ns, ne = s, e
+        for rs, re_, _c in runs:
+            L = re_ - rs
+            if L <= 0:
+                continue
+            if rs < s < re_:
+                if (re_ - s) / L >= 0.5:
+                    if s - rs <= W:
+                        ns = min(ns, rs)
+                elif re_ - s <= W:
+                    ns = max(ns, re_)
+            if rs < e < re_:
+                if (e - rs) / L >= 0.5:
+                    if re_ - e <= W:
+                        ne = max(ne, re_)
+                elif e - rs <= W:
+                    ne = min(ne, rs)
+        if ne - ns < 10:
+            ns, ne = s, e
+        if (ns, ne) != (s, e):
+            log(f"  bumper-anchor: {s:.1f}-{e:.1f}s -> {ns:.1f}-{ne:.1f}s")
+        out.append((round(ns, 2), round(ne, 2)) + tuple(blk[2:]))
+    return out
+
+
+def _bumper_anchor_blocks(mp3_path, blocks):
+    if not blocks or not mp3_path or not os.path.exists(mp3_path):
+        return blocks
+    try:
+        runs = _bumper_runs(mp3_path)
+    except Exception as exc:
+        log(f"  bumper-anchor: unavailable ({exc!r})")
+        return blocks
+    log(f"  bumper-anchor: {len(runs)} repeat runs")
+    return _bumper_straddle_snap(blocks, runs)
 
 
 def _music_per_second(mp3_path):
