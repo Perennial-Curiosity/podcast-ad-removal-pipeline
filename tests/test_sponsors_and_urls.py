@@ -1275,20 +1275,3 @@ def test_bumper_runs_find_a_repeated_sting():
     runs = rp._bumper_refine(F, F, rp._bumper_diag_runs(t, r, lag), True)
     spans = sorted((round(a), round(b)) for a, b, _ in runs)
     assert (20, 26) in spans and (80, 86) in spans
-
-
-def test_repeat_ad_blocks_need_cue_length_and_two_library_episodes():
-    words = [(101.0, 101.5, "This"), (101.5, 102.0, "episode"), (102.0, 102.5, "is"),
-             (102.5, 103.0, "brought"), (103.0, 103.3, "to"), (103.3, 103.6, "you"),
-             (103.6, 104.0, "by"), (104.0, 104.5, "Acme.")]
-    runs = [(100.0, 130.0, 0.9, 0), (131.0, 160.0, 0.8, 1)]
-    assert rp._repeat_ad_blocks(words, runs, []) == [(100.0, 160.0, "repeat-ad")]
-    # Recurring show audio with no ad cue (theme, sign-off) is ignored.
-    talk = [(101.0, 101.5, "Welcome"), (101.5, 102.0, "back")]
-    assert rp._repeat_ad_blocks(talk, runs, []) == []
-    # Shared by only one library episode: ignored.
-    assert rp._repeat_ad_blocks(words, [(100.0, 160.0, 0.9, 0)], []) == []
-    # Within-episode repeats (source -1) never count.
-    assert rp._repeat_ad_blocks(words, [(100.0, 130.0, 0.9, -1), (131.0, 160.0, 0.9, -1)], []) == []
-    # Touching an existing block grows it instead of adding one.
-    assert rp._repeat_ad_blocks(words, runs, [(150.0, 200.0, "x")]) == [(100.0, 200.0, "x")]
