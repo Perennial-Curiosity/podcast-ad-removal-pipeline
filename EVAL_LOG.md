@@ -1741,3 +1741,41 @@ on real ads. Kept behind a flag pending Muse's hand-marked episodes
 and more DAI shows; the large DAI start errors (−10 s) come from text
 over-extension (blocks starting 20-80 s early), which a ±10 s snap
 cannot fix — next step is using strong change-points to trim those.
+
+### Experiment 17b — sound-change start trim (flag `PAD_SOUNDCHANGE_TRIM=1`, default off)
+
+Goal: remove the remaining DAI start bias (−9.43 s with the snap) by
+trimming text-based starts that run 20–80 s early to a strong interior
+change-point. Offline sim (`eval_work/novelty/trim_sim.py`, base =
+sc-v3 predictions, cached words) first.
+
+**Finding: most of the DAI "early start" is not over-extension.** The
+prefixes before the DAI slot are real ads that both downloads got the
+same fill for (Dell, Google Workspace, Tremfya, Today Explained's
+missed-calls spot), so DAI-diff GT cannot see them. Trimming
+without a text check "improves" the DAI start bias to −5.6 s (N=90 s, p98),
+but would cut those real ads; trimming ends as well dropped DAI F1 to 68.2.
+
+Kept rule: start only; the strongest change-point peak in the episode's
+top 2% within 8–90 s of the start; keep ≥ max(15 s, half the block);
+**skip if the trimmed-off part has any ad-text evidence** (URL,
+sponsor variant, strong promo phrase, opening cue). Ends: no gain
+(mirrored rule moved the DAI end bias −1.67 → −2.55 s), so not trimmed.
+
+| gate (snap on in both) | sc-v3 (PR #7) | sc-t1 (+ trim) |
+|---|---|---|
+| batch1 notes F1 / start / abs | 44.6 / +4.17 / 22.96 | 44.6 / +5.17 / **21.96** |
+| BLAB48 | 39.2 | 39.2 (no audio) |
+| V4V clean FP | 1.71%, 1.11/h | 1.71%, 1.11/h |
+| snap diag | 5.44/8.78/4.86 | same (no audio) |
+| DAI F1 / R / start / abs | 77.3 / 100 / −9.43 / 13.75 | 77.3 / 100 / **−8.84 / 13.16**, genres same |
+| batch2 notes F1 | 40.3 | 40.3 (no change) |
+| batch2 brands F1 / start | 50.8 / +4.94 | 50.8 / +4.94 (no change) |
+
+Edges ≤2 s / ≤5 s: DAI 44/71% (same), batch1 28/44% → 30/46%.
+Trims: DAI Today Explained 1591→1601 (a 10 s word-less bumper before a
+baked ad), Daily Show FP 643→654 (show talk); batch1 value4value
+505→531 (GT 533), noagenda 3184→3211 (GT 3211). Trimming can only
+shrink blocks, so it cannot add false-positive time. Small but clean
+gain; kept behind its own flag. Extra cost ≈ 0 (reuses the snap's
+curve).
