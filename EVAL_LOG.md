@@ -1778,6 +1778,49 @@ box's AVX-512 BLAS, est. 10–20 s on a phone), so the port should cap
 the library, match only ±60 s around candidate edges (≈ 50× less), or
 use a peak-hash fingerprint instead.
 
+### Review fixes (Muse, PR #8) and owner-GT check (2026-11-29)
+
+- **Floor / ceiling re-check.** The anchor runs after the C2 floor
+  re-check, so `_bumper_straddle_snap` now restores the pre-anchor edges
+  if a move would leave a block shorter than `HEATMAP_MIN_AD_LEN` (30 s;
+  a block already shorter, e.g. an edge spot, may not shrink at all) or
+  longer than `MAX_AD_LEN` (M25 would drop it). Replaces the old 10 s
+  guard. Tests cover both. Re-run `ba-v3` on DAI: identical to ba-v2 in
+  both GT modes (no move on this set ever hit the floor or ceiling).
+- **Reproducibility.** `eval/bumper_anchor/build_library.py` builds a
+  show library (files or `--feed`); research scripts read paths from
+  `_paths.py` (`PAD_EVAL_WORK`, `PAD_DATASET`); the diff+supp DAI key
+  (`eval/data/dai_gt_supplemental.json`, `eval/DAI_SUPPLEMENTAL_GT.md`,
+  Exp 18) is cherry-picked onto this branch.
+- **Owner GT (Unsubscribe 286/287).** Fresh A/B downloads, A/B-diffed to
+  put the dynamic slots on the A clock; the slot positions are the
+  owner's hand-marked dynamic ads (`eval/groundtruth/owner_partial.json`)
+  shifted by this download's fill lengths (286: 6 slots, 287: 6 slots;
+  host reads are not in the key, so FP here = host-read ads, equal in
+  every variant). Library: 6 other episodes (283–289 / 284–290). Files
+  and steps: `eval/bumper_anchor/owner_unsub/`.
+
+| 286+287, 12 slots | recall | FP | median abs edge | within 1 s | within 2 s | p90 | signed start / end |
+|---|---|---|---|---|---|---|---|
+| base (flag off) | 1.00 (12/12) | 11 | 2.92 | 12.5% | 12.5% | 22.2 | −12.42 / +1.97 |
+| Exp 19 | 1.00 (12/12) | 11 | **2.84** | **16.7%** | **33.3%** | 22.2 | −12.48 / +2.69 |
+
+On the 7 owner-published slots only: median 2.92 → 2.92, within 1 s
+14.3% → 14.3%, within 2 s 14.3% → 28.6%, recall 1.00, FP unchanged.
+286: 16 repeat runs, no edge moved. 287: 39 runs, the five mid-roll /
+post-roll ends moved 0.5–2 s onto the slot end (−2.53 → −2.00, −2.44 →
+−1.50, −2.61 → −1.55, −2.69 → −1.45, −2.08 → −0.04 s); the pre-roll
+block 0–71 grew to 73.8 (its end is already +40 s past the 31 s slot:
+31–71 is same-fill ad copy the slot key cannot see), which is why the
+signed end mean moves away. Decision rule (median improves, within 1 s
+improves or holds, recall −0, FP +0): **passes on all 12 slots**, holds
+on the owner subset. The large start errors (−17 to −32 s) are the
+same diff artifact as on DAI (earlier same-fill copy in the break).
+
+The SponsorBlock 25-episode set is not in the repo (TESTS.md: local
+working files) and is not on the box, so it was not run; Exp 19 also
+needs a sibling library per show, which that set does not have.
+
 ## Experiment 18: DAI supplemental GT (same-fill / baked-in ads)
 
 The DAI-diff GT cannot see ads that got the same fill in both downloads or are

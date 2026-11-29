@@ -1,0 +1,80 @@
+{
+ "meta": {
+  "what": "Unsubscribe 286/287 dynamic-ad slots on one specific download (the A copy), from an A/B audio diff of two downloads (eval_work/real_audio_gt/dai/audio_align.py). Slot positions are the owner hand-marked dynamic ads of eval/groundtruth/owner_partial.json, shifted by the fill-length difference of this download (286: 0, 1421, 2419, 3589 -> 0, 1377, 2373, 3541.5; 287: 0, 1571, 2651 -> 0, 1541, 2620.5); slots 5-6 are the other dynamic slots of the same downloads. Host-read ads are NOT in this key, so FP counts here are host reads and only comparable across variants.",
+  "owner_subset": {
+   "286": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "287": [
+    0,
+    1,
+    2
+   ]
+  }
+ },
+ "286": {
+  "audio_sha256": "fac1ae8ebfa76b8c90d1813bd3f5cef3df094f93cb039792d807099bc94f3c8f",
+  "audio_size": 286254374,
+  "duration": 7148.146778,
+  "ads": [
+   [
+    0.0,
+    17.0
+   ],
+   [
+    1377.0,
+    1411.25
+   ],
+   [
+    2373.0,
+    2407.25
+   ],
+   [
+    3541.5,
+    3576.25
+   ],
+   [
+    4835.0,
+    4855.0
+   ],
+   [
+    7116.0,
+    7148.147
+   ]
+  ]
+ },
+ "287": {
+  "audio_sha256": "f6abc02f57b50ddae878a0e0b557a653fc210138982eed8955230a2f8ab50e9c",
+  "audio_size": 328793608,
+  "duration": 8211.643878,
+  "ads": [
+   [
+    0.0,
+    31.0
+   ],
+   [
+    1541.0,
+    1575.0
+   ],
+   [
+    2620.5,
+    2654.5
+   ],
+   [
+    3972.5,
+    4006.75
+   ],
+   [
+    5273.5,
+    5307.25
+   ],
+   [
+    8179.5,
+    8211.644
+   ]
+  ]
+ }
+}
