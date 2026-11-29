@@ -1193,3 +1193,19 @@ def test_refilter_fill_upgrades_v2_without_whisper():
     assert all(w in words for w in real)
     assert m["version"] == rp.GAP_FILL_VERSION and m["n_dropped_junk"] == 1
 
+
+
+def test_url_window_not_thrown_past_long_wordless_gap():
+    # A long word gap (a dark, untranscribed ad bed) is not a silence
+    # to snap across: the raw start sits inside it, and snapping to
+    # its far side used to drop the URL segment (batch2 synth-017).
+    pre = _mk("We were talking about the mountains and the tunnel and the trains.", 0.0)
+    ad = _mk(
+        "That's why we built a new way to do payroll at bamboohr dot com. "
+        "Signing up is simple and the whole team will love it today.",
+        120.0,
+    )
+    words = pre + ad
+    url_t = [w[0] for w in ad if "bamboohr" in w[2].lower()][0]
+    segs = rp._method_url(words, [(pre[-1][1], ad[0][0])], None)
+    assert any(s <= url_t <= e for s, e, _ in segs), segs

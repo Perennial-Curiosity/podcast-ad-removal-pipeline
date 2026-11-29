@@ -88,6 +88,15 @@ _CONTENT_METHODS = frozenset({'cta', 'brand', 'cluster', 'cluster-popular',
 # mentions, not to one window. 180s is the segment span cap the URL
 # grouping already uses.
 ORPHAN_GAP_MAX = 180.0
+# T2-N1 inside-silence snap, bounded (Grok, rebase 2026-11-29): a
+# "pause" from get_pauses can be a long wordless transcript gap (a
+# music-bed ad Whisper left dark, Experiment 14), not a silence.
+# Snapping a raw URL / orphan edge to the far side of such a gap
+# threw the evidence out of its own window (batch2 synth-017
+# BambooHR: 615.6s inside a 537-659s gap -> start 658.6s, segment
+# dropped). Only pauses up to this long count as a silence to snap
+# across; the adjacent-pause rule still applies to longer ones.
+SNAP_INSIDE_MAX_PAUSE = 10.0
 # TEMP (rebase A/B, removed before merge): 'densest' = Muse M11,
 # 'groups' = Grok v5 one-window-per-90s-group.
 ORPHAN_SPLIT_MODE = os.environ.get("PAD_ORPHAN_MODE", "densest")
@@ -5196,7 +5205,7 @@ def _method_url(words, silences, own_domains=None):
         # the silence END (pe) and the end to the silence START (ps),
         # as _expand_tight_cluster already does.
         for ps, pe in pauses:
-            if ps <= start < pe:
+            if ps <= start < pe and pe - ps <= SNAP_INSIDE_MAX_PAUSE:
                 # T2-N1: a raw edge strictly INSIDE a silence snaps to
                 # the speech side (the silence end), as the adjacent
                 # case below already does.
@@ -5206,7 +5215,7 @@ def _method_url(words, silences, own_domains=None):
                 start = pe
                 break
         for ps, pe in reversed(pauses):
-            if ps < end <= pe:
+            if ps < end <= pe and pe - ps <= SNAP_INSIDE_MAX_PAUSE:
                 # T2-N1: a raw edge strictly INSIDE a silence snaps to
                 # the speech side (the silence start).
                 end = ps
@@ -5312,7 +5321,7 @@ def _method_brand_orphan(words, sponsors, silences):
             # Snap to speech (M23): start to the silence end, end to
             # the silence start.
             for ps, pe in pauses:
-                if ps <= start < pe:
+                if ps <= start < pe and pe - ps <= SNAP_INSIDE_MAX_PAUSE:
                     # T2-N1: a raw edge strictly INSIDE a silence snaps
                     # to the speech side (the silence end).
                     start = pe
@@ -5321,7 +5330,7 @@ def _method_brand_orphan(words, sponsors, silences):
                     start = pe
                     break
             for ps, pe in reversed(pauses):
-                if ps < end <= pe:
+                if ps < end <= pe and pe - ps <= SNAP_INSIDE_MAX_PAUSE:
                     end = ps
                     break
                 if pe <= end and end - pe <= 6.0:
