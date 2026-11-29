@@ -1248,6 +1248,24 @@ def test_musicbed_clips_to_text_and_self_calibrates():
     assert rp._method_musicbed(None, [(110.0, 400.0, "acme", "cta")], scores=inv) == []
 
 
+def test_musicbed_missing_model_is_a_logged_noop(monkeypatch, tmp_path):
+    monkeypatch.setenv("PAD_YAMNET_MODEL", str(tmp_path / "absent.tflite"))
+    monkeypatch.setattr(rp, "_YAMNET", {})
+    assert rp._music_per_second(str(tmp_path / "x.mp3")) is None
+    text = [(310.0, 400.0, "acme", "cta")]
+    assert rp._method_musicbed(str(tmp_path / "x.mp3"), text) == []
+
+
+def test_fetch_yamnet_pins_the_evaluated_model():
+    import importlib.util, os
+    spec = importlib.util.spec_from_file_location(
+        "fetch_yamnet", os.path.join(os.path.dirname(rp.__file__), "fetch_yamnet.py"))
+    fy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fy)
+    assert fy.URL.startswith("https://storage.googleapis.com/mediapipe-models/")
+    assert len(fy.SHA256) == 64
+
+
 def test_bumper_straddle_snap_extends_ad_copy_and_trims_show_audio():
     # Repeat run mostly inside the block at its start -> ad copy: cover it.
     assert rp._bumper_straddle_snap([(100.0, 200.0, "x")], [(97.0, 130.0, 0.9)]) == [(97.0, 200.0, "x")]
