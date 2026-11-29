@@ -1246,3 +1246,48 @@ def test_musicbed_clips_to_text_and_self_calibrates():
     inv[600:660] = 0.8
     inv[900:960] = 0.8
     assert rp._method_musicbed(None, [(110.0, 400.0, "acme", "cta")], scores=inv) == []
+
+
+def test_soundchange_curve_peaks_at_a_splice():
+    import pytest
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(0)
+    sr = 16000
+    t = np.arange(600 * sr) / sr
+    audio = (0.05 * rng.standard_normal(len(t))).astype(np.float32)
+    # 'ad' 300-360 s: a loud tone + different noise colour
+    seg = slice(300 * sr, 360 * sr)
+    audio[seg] = (0.3 * np.sin(2 * np.pi * 440 * t[seg])
+                  + 0.01 * rng.standard_normal(60 * sr)).astype(np.float32)
+    feats = rp._spec_per_second(audio)
+    assert feats.shape == (600, 82)
+    c = rp._soundchange_curve(feats)
+    top = set(int(i) for i in np.argsort(-c)[:6])
+    assert any(abs(i - 300) <= 1 for i in top) and any(abs(i - 360) <= 1 for i in top)
+
+
+def test_soundchange_snap_moves_to_nearby_change_only():
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200)
+    c[300] = 5.0   # strong change near the start edge
+    c[700] = 5.0   # strong change far from any edge
+    c += np.linspace(0, 0.01, 1200)  # break ties
+    out = rp._soundchange_snap_edges([(304.0, 400.0, "acme")], None, curve=c)
+    assert out == [(300.0, 400.0, "acme")]
+    # no strong change within SOUNDCHANGE_SNAP_S of either edge: unchanged
+    out = rp._soundchange_snap_edges([(500.0, 560.0, "acme")], None, curve=c)
+    assert out == [(500.0, 560.0, "acme")]
+    # never crosses into the previous block
+    out = rp._soundchange_snap_edges([(250.0, 302.0, "a"), (308.0, 400.0, "b")], None, curve=c)
+    assert out[1][0] == 308.0 or out[1][0] >= out[0][1]
+
+
+def test_soundchange_snap_grows_less_than_it_shrinks():
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    c[292] = 5.0  # 8 s before the start: outward, beyond SOUNDCHANGE_SNAP_OUT_S
+    c[408] = 5.0  # 8 s before the end: inward, within SOUNDCHANGE_SNAP_S
+    out = rp._soundchange_snap_edges([(300.0, 416.0, "acme")], None, curve=c)
+    assert out == [(300.0, 408.0, "acme")]

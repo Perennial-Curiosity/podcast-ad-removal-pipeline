@@ -204,7 +204,40 @@ MUSICBED_ALIGN_S = 20.0
 # (Experiment 16: story shows with scored narration, e.g. Crime Junkie,
 # Throughline, have drier ads than content and switch it off).
 MUSICBED_MIN_LIFT = 0.25
-_MUSICBED_AUDIO_METHODS = ('voice', 'reverb', 'duplicate', 'wordless', 'musicbed')
+_MUSICBED_AUDIO_METHODS = ('voice', 'reverb', 'duplicate', 'wordless', 'musicbed', 'soundchange')
+# Sound-change edge snap (Experiment 17, OFF by default;
+# PAD_SOUNDCHANGE_SNAP=1). Per-second log-mel statistics (40 bands mean
+# and std + loudness + flatness; numpy only, no model, ~1-2 CPU-s per
+# audio hour plus the shared ffmpeg decode), standardized per episode
+# and reduced to 24 PCA dims. A change-point score compares the 4 s
+# before and after each second. A final block edge moves to the nearest
+# local change-point peak (inward within SOUNDCHANGE_SNAP_S, outward
+# within SOUNDCHANGE_SNAP_OUT_S) that is in the
+# episode's top (100 - SOUNDCHANGE_PCT)% -- a produced spot or a DAI
+# splice changes the sound abruptly, so the strongest nearby change is
+# usually the true edge. Edges with no strong change nearby are left
+# alone. DAI-diff: change peaks sit within 2 s of 62% of real ad starts
+# and 60% of ends (chance 4%).
+SOUNDCHANGE_SNAP = os.environ.get("PAD_SOUNDCHANGE_SNAP") == "1"
+SOUNDCHANGE_SNAP_S = 10       # inward search (shrinking a block)
+SOUNDCHANGE_SNAP_OUT_S = 5    # outward search (growing a block)
+SOUNDCHANGE_PCT = 95.0
+SOUNDCHANGE_W = 4
+SOUNDCHANGE_DIMS = 24
+# Sound-change (novelty) vote (Experiment 17, OFF by default;
+# PAD_SOUNDCHANGE_VOTE=1). YAMNet's 1024-d embedding (the classifier's
+# pooled layer, read from the same TFLite run as the music-bed scores),
+# per-episode standardized, 24 PCA dims, 15 s smoothing; novelty =
+# distance from the episode median. Like the music-bed vote it is
+# corroboration only: a novel run that lines up with a text candidate
+# edge votes on that candidate, clipped to it, in episodes where text
+# candidates are clearly more novel than the rest.
+SOUNDCHANGE_VOTE = os.environ.get("PAD_SOUNDCHANGE_VOTE") == "1"
+SOUNDCHANGE_VOTE_PCT = 85.0
+SOUNDCHANGE_VOTE_MIN_S = 10
+SOUNDCHANGE_VOTE_MAX_S = 150
+SOUNDCHANGE_VOTE_ALIGN_S = 20.0
+SOUNDCHANGE_VOTE_MIN_LIFT = 0.20
 # Whisper threads: faster-whisper's own default is 4; never use every
 # core (8 threads on 8 vCPUs was slower and, with AMX on, corrupted).
 WHISPER_THREADS = int(os.environ.get("PAD_WHISPER_THREADS") or
@@ -3105,6 +3138,9 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         _mb = _method_musicbed
         candidates.extend([(s, e, l, 'musicbed') for s, e, l in
                            _mb(mp3_path, candidates)])
+    if SOUNDCHANGE_VOTE and mp3_path:
+        candidates.extend([(s, e, l, 'soundchange') for s, e, l in
+                           _method_soundchange(mp3_path, candidates)])
 
     if not candidates:
         if candidates_out is not None:
@@ -3790,6 +3826,8 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         tag="post-grow refine end")
     blocks = _extend_edge_through_leading_gap(sorted(blocks), words, nw)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
+    if SOUNDCHANGE_SNAP and mp3_path and blocks:
+        blocks = _soundchange_snap_edges(sorted(blocks), mp3_path)
 
     # Final length validation (M25): the same-label and brand-orphan
     # merges and the fragment growth / pod merge above can push a block past MAX_AD_LEN. Drop over-long
@@ -6115,6 +6153,234 @@ def _v4vish_near(nw, i, radius=40):
 
 
 _YAMNET = {}
+_SPEC = {}
+_YAMNET_EMB = {}
+
+
+def _spec_per_second(audio, sr=16000):
+    """Per-second log-mel statistics: 40-band log-mel mean and std over
+    25 ms / 10 ms frames, log RMS and log spectral flatness (82 dims)."""
+    import numpy as np
+    n = len(audio) // sr
+    if n < 1:
+        return np.zeros((0, 82), dtype=np.float32)
+    nfft = 512
+    if "fb" not in _SPEC:
+        def mel(f):
+            return 2595 * np.log10(1 + f / 700)
+
+        def imel(m):
+            return 700 * (10 ** (m / 2595) - 1)
+        pts = imel(np.linspace(mel(60), mel(7600), 42))
+        bins = np.floor((nfft + 1) * pts / sr).astype(int)
+        fb = np.zeros((40, nfft // 2 + 1), np.float32)
+        for i in range(40):
+            a, b, c = bins[i], bins[i + 1], bins[i + 2]
+            fb[i, a:b] = (np.arange(a, b) - a) / max(b - a, 1)
+            fb[i, b:c] = (c - np.arange(b, c)) / max(c - b, 1)
+        _SPEC["fb"] = fb
+        _SPEC["win"] = np.hanning(400).astype(np.float32)
+    fb, win = _SPEC["fb"], _SPEC["win"]
+    audio = np.concatenate([np.asarray(audio[:n * sr], np.float32),
+                            np.zeros(400, np.float32)])
+    lms, fls = [], []
+    for c in range(0, n, 60):  # 60 s chunks keep memory flat
+        k = min(n, c + 60) - c
+        seg = np.ascontiguousarray(audio[c * sr:(c + k) * sr + 240], dtype=np.float32)
+        nf = (len(seg) - 400) // 160 + 1
+        fr = np.lib.stride_tricks.as_strided(
+            seg, (nf, 400), (seg.strides[0] * 160, seg.strides[0])) * win
+        pw = np.abs(np.fft.rfft(fr, nfft)) ** 2 + 1e-10
+        lms.append(np.log(pw @ fb.T + 1e-8)[:k * 100])
+        fls.append((np.exp(np.mean(np.log(pw), 1)) / np.mean(pw, 1))[:k * 100])
+    lm = np.concatenate(lms)
+    fl = np.concatenate(fls)
+    m = lm.shape[0] // 100
+    lm = lm[:m * 100].reshape(m, 100, 40)
+    fl = fl[:m * 100].reshape(m, 100)
+    rms = np.sqrt(np.mean(np.asarray(audio[:m * sr], np.float32).reshape(m, sr) ** 2, 1) + 1e-12)
+    return np.concatenate([lm.mean(1), lm.std(1), np.log(rms)[:, None],
+                           np.log(fl.mean(1) + 1e-8)[:, None]], 1).astype(np.float32)
+
+
+def _soundchange_curve(feats):
+    """Change-point score per second: distance between the mean of the
+    SOUNDCHANGE_W seconds before and after, on per-episode standardized
+    PCA features (near-silent seconds excluded from the fit)."""
+    import numpy as np
+    X = np.asarray(feats, dtype=np.float64)
+    n = len(X)
+    W = SOUNDCHANGE_W
+    if n < 4 * W + 60:
+        return None
+    lr = X[:, 80]
+    keep = lr > np.percentile(lr, 10) - 0.5
+    mu = X[keep].mean(0)
+    sd = X[keep].std(0) + 1e-6
+    Z = (X - mu) / sd
+    _, _, vt = np.linalg.svd(Z[keep][::2], full_matrices=False)
+    P = Z @ vt[:SOUNDCHANGE_DIMS].T
+    cs = np.cumsum(np.vstack([np.zeros((1, P.shape[1])), P]), 0)
+    c = np.zeros(n)
+    t = np.arange(W, n - W)
+    c[W:n - W] = np.linalg.norm((cs[t] - cs[t - W]) - (cs[t + W] - cs[t]), axis=1) / W
+    return c
+
+
+def _soundchange_snap_edges(blocks, mp3_path, curve=None):
+    """Move each block edge to the nearest strong change-point peak
+    (inward within SOUNDCHANGE_SNAP_S, outward within
+    SOUNDCHANGE_SNAP_OUT_S; see SOUNDCHANGE_SNAP). Never moves an
+    edge across a neighbouring block or shrinks a block below half
+    its length."""
+    import numpy as np
+    c = curve
+    if c is None:
+        try:
+            c = _soundchange_curve(_spec_per_second(_load_wav_f32(mp3_path)))
+        except Exception as exc:
+            log(f"  sound-change: unavailable ({exc!r})")
+            return blocks
+    if c is None:
+        return blocks
+    n = len(c)
+    th = np.percentile(c, SOUNDCHANGE_PCT)
+
+    def snap(t, side):
+        # outward = earlier for a start, later for an end
+        back, fwd = ((SOUNDCHANGE_SNAP_OUT_S, SOUNDCHANGE_SNAP_S) if side == "start"
+                     else (SOUNDCHANGE_SNAP_S, SOUNDCHANGE_SNAP_OUT_S))
+        lo = max(0, int(round(t - back)))
+        hi = min(n, int(round(t + fwd)) + 1)
+        cand = [j for j in range(lo, hi)
+                if c[j] >= th and c[j] == c[max(0, j - 2):j + 3].max()]
+        if not cand:
+            return t
+        return float(min(cand, key=lambda j: abs(j - t)))
+
+    out = []
+    for i, (s, e, l) in enumerate(blocks):
+        s2, e2 = snap(s, "start"), snap(e, "end")
+        prev_e = out[-1][1] if out else -1.0
+        next_s = blocks[i + 1][0] if i + 1 < len(blocks) else float("inf")
+        if s2 < prev_e:
+            s2 = s
+        if e2 > next_s:
+            e2 = e
+        if e2 - s2 < max(5.0, 0.5 * (e - s)):
+            s2, e2 = s, e
+        if (s2, e2) != (s, e):
+            log(f"  sound-change snap {s:.1f}-{e:.1f}s -> {s2:.1f}-{e2:.1f}s ('{l}')")
+        out.append((s2, e2, l))
+    return out
+
+
+def _yamnet_embedding_per_second(mp3_path):
+    """Per-second YAMNet 1024-d embedding (dequantized), or None."""
+    path = _yamnet_model_path()
+    if not path:
+        return None
+    try:
+        import numpy as np
+        if "interp" not in _YAMNET_EMB:
+            try:
+                from ai_edge_litert.interpreter import Interpreter
+            except ImportError:
+                from tflite_runtime.interpreter import Interpreter
+            it = Interpreter(path, num_threads=2,
+                             experimental_preserve_all_tensors=True)
+            it.allocate_tensors()
+            det = [d for d in it.get_tensor_details()
+                   if d["name"].endswith("layer28/reduce_mean")]
+            if not det:
+                return None
+            _YAMNET_EMB.update(interp=it, inp=it.get_input_details()[0]["index"],
+                               emb=det[0]["index"], q=det[0]["quantization"])
+        it = _YAMNET_EMB["interp"]
+        audio = _load_wav_f32(mp3_path)
+        n = len(audio) // 16000
+        out = np.zeros((n, 1024), dtype=np.float32)
+        sc, zp = _YAMNET_EMB["q"]
+        for k in range(n):
+            fr = audio[k * 16000:k * 16000 + 15600]
+            if len(fr) < 15600:
+                fr = np.pad(fr, (0, 15600 - len(fr)))
+            it.set_tensor(_YAMNET_EMB["inp"], np.ascontiguousarray(fr, dtype=np.float32))
+            it.invoke()
+            e = it.get_tensor(_YAMNET_EMB["emb"]).reshape(-1).astype(np.float32)
+            out[k] = (e - zp) * sc if sc else e
+        return out
+    except Exception as exc:
+        log(f"  sound-change vote: unavailable ({exc!r})")
+        return None
+
+
+def _novelty_per_second(emb):
+    """Distance from the episode's median sound (YAMNet embedding,
+    standardized, 24 PCA dims, 15 s smoothing)."""
+    import numpy as np
+    X = np.asarray(emb, dtype=np.float64)
+    n = len(X)
+    if n < 120:
+        return None
+    mu = X.mean(0)
+    sd = X.std(0) + 1e-6
+    Z = (X - mu) / sd
+    _, _, vt = np.linalg.svd(Z[::2], full_matrices=False)
+    P = Z @ vt[:SOUNDCHANGE_DIMS].T
+    cs = np.cumsum(np.vstack([np.zeros((1, P.shape[1])), P]), 0)
+    lo = np.clip(np.arange(n) - 7, 0, n)
+    hi = np.clip(np.arange(n) + 8, 0, n)
+    Ps = (cs[hi] - cs[lo]) / (hi - lo)[:, None]
+    return np.linalg.norm(Ps - np.median(Ps, 0), axis=1)
+
+
+def _method_soundchange(mp3_path, candidates, novelty=None):
+    """Weak vote: a run of unusual sound (_novelty_per_second above the
+    episode's SOUNDCHANGE_VOTE_PCT percentile) with an edge within
+    SOUNDCHANGE_VOTE_ALIGN_S of a text candidate it overlaps, in
+    episodes whose text candidates are clearly more novel than the rest.
+    Clipped to the text candidate: never moves a block edge outward."""
+    import numpy as np
+    text = [(s, e) for s, e, l, meth in candidates
+            if meth not in _MUSICBED_AUDIO_METHODS]
+    if not text:
+        return []
+    d = novelty
+    if d is None:
+        emb = _yamnet_embedding_per_second(mp3_path)
+        d = _novelty_per_second(emb) if emb is not None else None
+    if d is None:
+        return []
+    on = d > np.percentile(d, SOUNDCHANGE_VOTE_PCT)
+    lift = _musicbed_lift(on, text)
+    if lift is None or lift < SOUNDCHANGE_VOTE_MIN_LIFT:
+        log(f"  sound-change vote: off (lift {lift if lift is None else round(lift, 2)})")
+        return []
+    runs = []
+    n = len(on)
+    i = 0
+    while i < n:
+        if not on[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and on[j]:
+            j += 1
+        if SOUNDCHANGE_VOTE_MIN_S <= j - i <= SOUNDCHANGE_VOTE_MAX_S:
+            runs.append((float(i), float(j)))
+        i = j
+    out = []
+    for rs, re_ in runs:
+        for cs, ce in text:
+            a, b = max(rs, cs), min(re_, ce)
+            if b - a < 8:
+                continue
+            if abs(rs - cs) <= SOUNDCHANGE_VOTE_ALIGN_S or abs(re_ - ce) <= SOUNDCHANGE_VOTE_ALIGN_S:
+                out.append((float(a), float(b), "sound-change"))
+                log(f"  sound-change vote {a:.0f}s-{b:.0f}s (run {rs:.0f}-{re_:.0f}s, text {cs:.0f}-{ce:.0f}s, lift {lift:+.2f})")
+                break
+    return out
 
 
 def _yamnet_model_path():
