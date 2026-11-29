@@ -1777,3 +1777,41 @@ already-processed episodes. Phone cost needs work: matching is
 box's AVX-512 BLAS, est. 10–20 s on a phone), so the port should cap
 the library, match only ±60 s around candidate edges (≈ 50× less), or
 use a peak-hash fingerprint instead.
+
+## Experiment 18: DAI supplemental GT (same-fill / baked-in ads)
+
+The DAI-diff GT cannot see ads that got the same fill in both downloads or are
+baked in. I hand-reviewed all 10 scored A-side transcripts and added
+`gt_supplemental.json`: **29 high-confidence ad spans** in 6 episodes and
+**4 borderline spans**. The borderline ones are funder credits and network or
+podcast self-promo, and are not scored by default. Edges come from word timestamps,
+snapped to a log-mel change-point peak within 3 s where one exists. Spec:
+`eval/DAI_SUPPLEMENTAL_GT.md`. Scorer: `eval/dai_gt_modes.py` and
+`run_dai_eval.py --gt-mode`. The union merges spans with gaps ≤ 6 s into pods.
+`gt.json` is untouched.
+
+| label | GT mode | cov P / R / F1 (TP/FP/FN) | start signed / abs | end signed / abs | ≤2s / ≤5s |
+|---|---|---|---|---|---|
+| PR #5 = PR #6 off (fix2-densest) | diff | 63.0 / 100.0 / 77.3 (17/10/0) | -10.30 / 14.26 | -2.08 / 5.28 | 35% / 68% |
+| | diff+supp | 85.2 / 79.3 / **82.1** (23/4/6) | **-1.85** / 12.33 | -2.83 / 2.99 | 43% / 70% |
+| PR #6 on (mb-v3) | diff | identical to fix2-densest | | | |
+| | diff+supp | identical to fix2-densest | | | |
+| PR #7 snap (sc-v3) | diff | 63.0 / 100.0 / 77.3 (17/10/0) | -9.43 / 13.75 | -1.67 / 4.84 | 44% / 71% |
+| | diff+supp | 81.5 / 75.9 / 78.6 (22/5/7) | -1.85 / 12.44 | -2.46 / 2.47 | 50% / 73% |
+| PR #7 snap+trim (sc-t1) | diff | 63.0 / 100.0 / 77.3 (17/10/0) | -8.84 / 13.16 | -1.67 / 4.84 | 44% / 71% |
+| | diff+supp | 81.5 / 75.9 / 78.6 (22/5/7) | **-0.90** / 11.48 | -2.46 / 2.47 | 55% / 77% |
+
+Takeaways:
+- The -10 s "early start" bias was mostly a GT artifact. With the supplemental ads,
+  signed start bias is about -1 to -2 s. Six of the ten diff-mode FPs are real ads.
+- The remaining misses are real. Under diff+supp, all labels miss Radiolab's
+  891-1064 pod (only Odoo, 966-996, is found, which counts as FP+FN), Athletic's
+  0-120 pre-roll pod (split into 0-49 and 53-90) and its 1368-1482 Gusto+Verizon
+  pod, Daily Show's Carvana pre-roll (0-32) and McDonald's spot (1913-1931), and
+  Science Vs' Chase+Zepbound pod (134-259). The only genuine content FP is
+  Athletic 1291-1311.
+- The snap costs one TP under diff+supp. At Radiolab 1509-1547 (Earthjustice
+  followed by McDonald's) it moved the block start 1527 → 1533, onto the boundary
+  *between* two ads in the pod. That is the known failure mode of change-point
+  snapping inside pods. The edge gains remain: |end| 2.99 → 2.47, within-2 s
+  43 → 55% (snap+trim).
