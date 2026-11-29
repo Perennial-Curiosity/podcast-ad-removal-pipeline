@@ -246,6 +246,12 @@ POD_TIGHT_GAP_S = 6.0
 # Exp 19b: promotion needs sponsorship language (strong commercial or an
 # opening cue) and the promoted start moves to that opening cue.
 POD_MERGE_STRICT = os.environ.get("PAD_POD_MERGE_STRICT") == "1"
+# Exp 19c (strict only): accepted blocks merge only when touching or when
+# the gap itself carries sponsorship language; a promoted break's end is
+# pulled in to its last URL/CTA/disclaimer phrase.
+POD_TOUCH_GAP_S = 1.0
+POD_END_GAP_S = 1.5
+POD_END_PAD_S = 0.5
 SOUNDCHANGE_TRIM_S = 90
 SOUNDCHANGE_TRIM_PCT = 98.0
 SOUNDCHANGE_TRIM_MIN_S = 8
@@ -6300,6 +6306,10 @@ def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, s
             e2 = e
         if e2 - s2 < max(5.0, 0.5 * (e - s)):
             s2, e2 = s, e
+        # Floor re-check (C2 for this stage): never shrink a block below
+        # the lowest heat-map floor.
+        if e2 - s2 < HEATMAP_MIN_AD_LEN and e2 - s2 < e - s:
+            s2, e2 = s, e
         if (s2, e2) != (s, e):
             log(f"  sound-change snap {s:.1f}-{e:.1f}s -> {s2:.1f}-{e2:.1f}s ('{l}')")
         out.append((s2, e2, l))
@@ -6375,20 +6385,57 @@ def _pod_promote_and_merge(blocks, candidates, words, nw, sponsors):
     allb = sorted(blocks + [(s, e, f"pod/url:{l}") for s, e, l in promoted])
     out = []
     pset = {(s, e) for s, e, _ in promoted}
+
+    def accepted_pair_ok(a_end, b_start):
+        g = b_start - a_end
+        if not POD_MERGE_STRICT:
+            return g <= POD_TIGHT_GAP_S
+        # strict: touching blocks, or a short gap that itself carries
+        # sponsorship language (an ad-to-ad hand-off)
+        return g <= POD_TOUCH_GAP_S or (
+            g <= POD_TIGHT_GAP_S and a_end + 0.2 < b_start - 0.2
+            and _window_has_strong_commercial(words, nw, a_end + 0.2, b_start - 0.2))
+
+    def tighten_end(s0, e0):
+        """Promoted break end -> end of the phrase holding its last
+        URL / CTA / disclaimer word, plus POD_END_PAD_S."""
+        idx = [j for j, w in enumerate(words) if s0 <= w[0] and w[1] <= e0 + 0.5]
+        last = None
+        for j in reversed(idx):
+            if _adish_in_window(words, nw, words[j][0], words[j][1], variants):
+                last = j
+                break
+        if last is None:
+            return e0
+        k = last
+        while (k + 1 < len(words) and words[k + 1][0] < e0
+               and words[k + 1][0] - words[k][1] < POD_END_GAP_S):
+            k += 1
+        ne = min(e0, float(words[k][1]) + POD_END_PAD_S)
+        if ne < e0 - 0.5:
+            log(f"  pod tighten end {e0:.1f}s -> {ne:.1f}s")
+        return ne
+
     for s, e, l in allb:
         # two accepted blocks merge only across a tight gap (a separate
         # splitter decided they differ); a promoted suspect joins its
         # neighbour across any short gap that reads as an ad
-        tight = out and s - out[-1][1] <= POD_TIGHT_GAP_S
-        either_promoted = out and ((s, e) in pset or out[-1][3])
-        if out and (tight or (either_promoted and gap_ok(out[-1][1], s))) \
+        isp = (s, e) in pset
+        either_promoted = out and (isp or out[-1][3])
+        if out and ((not either_promoted and accepted_pair_ok(out[-1][1], s))
+                    or (either_promoted and gap_ok(out[-1][1], s))) \
                 and max(e, out[-1][1]) - out[-1][0] <= MAX_AD_LEN:
-            ps, pe, pl, pp = out[-1]
+            ps, pe, pl, pp, ep = out[-1]
             log(f"  pod merge {ps:.0f}s-{pe:.0f}s + {s:.0f}s-{e:.0f}s")
-            out[-1] = (ps, max(pe, e), pl, pp or (s, e) in pset)
+            out[-1] = (ps, max(pe, e), pl, pp or isp, isp if e >= pe else ep)
         else:
-            out.append((s, e, l, (s, e) in pset))
-    return [(s, e, l) for s, e, l, _ in out]
+            out.append((s, e, l, isp, isp))
+    res = []
+    for s, e, l, _, end_promoted in out:
+        if POD_MERGE_STRICT and end_promoted:
+            e = max(s + MIN_AD_LEN, tighten_end(s, e))
+        res.append((s, e, l))
+    return res
 
 def _soundchange_trim_starts(blocks, curve, words, nw, sponsors):
     """See SOUNDCHANGE_TRIM: move a block start inward to the strongest
@@ -6409,6 +6456,8 @@ def _soundchange_trim_starts(blocks, curve, words, nw, sponsors):
         cand = []
         for j in range(lo, hi):
             if c[j] < th or c[j] != c[j - 2:j + 3].max() or e - j < keep:
+                continue
+            if e - j < HEATMAP_MIN_AD_LEN:  # floor re-check (C2)
                 continue
             if (_adish_in_window(words, nw, s, j, variants)
                     or _window_has_strong_commercial(words, nw, s, j)

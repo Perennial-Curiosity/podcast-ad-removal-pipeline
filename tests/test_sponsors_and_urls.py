@@ -1347,3 +1347,37 @@ def test_pod_merge_strict_needs_sponsorship_language(monkeypatch):
     monkeypatch.setattr(rp, "POD_MERGE_STRICT", True)
     out = rp._pod_promote_and_merge(blocks, cands, talk, nw, [])
     assert [(s, e) for s, e, _ in out] == [(100.0, 160.0)]
+
+
+def test_pod_merge_strict_accepted_gap_and_end_tighten(monkeypatch):
+    monkeypatch.setattr(rp, "POD_MERGE_STRICT", True)
+    talk = [(float(i), i + 0.6, "and that was our story today") for i in range(0, 1000, 2)]
+    nw = rp.norm_words(talk)
+    # accepted blocks 5 s apart with plain talk between: stay separate
+    out = rp._pod_promote_and_merge([(100.0, 160.0, "a"), (165.0, 220.0, "b")], [], talk, nw, [])
+    assert len(out) == 2
+    # touching accepted blocks merge
+    out = rp._pod_promote_and_merge([(100.0, 160.0, "a"), (160.5, 220.0, "b")], [], talk, nw, [])
+    assert [(s, e) for s, e, _ in out] == [(100.0, 220.0)]
+    # a promoted break ends at its last URL phrase + pad, not at the suspect end
+    words = ([(300.0 + i, 300.6 + i, "this episode is brought to you by zork") for i in range(0, 4, 2)]
+             + [(304.0 + i, 304.6 + i, "great stuff") for i in range(0, 30, 2)]
+             + [(334.0, 334.6, "zork.com")]
+             + [(340.0 + i, 340.6 + i, "and that was our story today") for i in range(0, 20, 2)])
+    nw2 = rp.norm_words(words)
+    out = rp._pod_promote_and_merge([(240.0, 299.0, "a")], [(300.0, 358.0, "zork", "url")], words, nw2, [])
+    assert len(out) == 1 and abs(out[0][1] - 335.1) < 0.01
+
+
+def test_soundchange_snap_and_trim_respect_floor():
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    floor = rp.HEATMAP_MIN_AD_LEN
+    s0, e0 = 300.0, 300.0 + floor + 4
+    c[int(s0) + 8] = 5.0  # inward change would leave the block below the floor
+    out = rp._soundchange_snap_edges([(s0, e0, "acme")], None, curve=c)
+    assert out[0][1] - out[0][0] >= floor
+    talk = [(s0 + i, s0 + i + 0.6, "and that was our story today") for i in range(0, 30, 2)]
+    out = rp._soundchange_trim_starts([(s0, e0, "acme")], c, talk, rp.norm_words(talk), [])
+    assert out[0][1] - out[0][0] >= floor
