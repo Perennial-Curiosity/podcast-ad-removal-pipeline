@@ -1932,3 +1932,125 @@ at the same F1). They come from merging blocks across short gaps (sc-pod shows
 the same). This is why sc-pod2 stays off pending review. Next: limit the
 accepted+accepted tight merge, or skip it when the gap holds a topic shift, and
 re-check BLAB edges.
+
+### Experiment 19c: strict pod merge guard + promoted end tighten (sc-pod3), floor re-check
+
+- Under `PAD_POD_MERGE_STRICT=1`, two already accepted blocks merge only if they touch (gap ≤ 1 s) or the gap
+  holds sponsorship language. This fixes the BLAB start regression from 19b (one FP, u7ecuuwssic 5276-5397,
+  had been tight-merged into the 5402-5618 break).
+- A promoted break's end is tightened to its last URL, disclaimer or CTA + 0.5 s.
+- Floor re-check (Muse review point 3): after snap or trim, a block that would end up below
+  `HEATMAP_MIN_AD_LEN` (30 s) and smaller than before goes back to its pre-snap edges. The trim skips any
+  candidate cut that would leave less than 30 s. Covered by tests; 104 pass.
+
+| gate | sc-pg | sc-pod2 | **sc-pod3** |
+|---|---|---|---|
+| batch1 notes F1 | 44.6 | 44.6 | 44.6 |
+| BLAB48 F1 / signed start / abs | 39.2 / -2.44 / 15.59 | 39.6 / -5.68 / 18.83 | **39.4 / -2.44 / 15.59** |
+| V4V | 1.71% / 1.11 per h | 1.72% / 1.06 per h | 1.71% / 1.11 per h |
+| snap diag | 5.44/8.78/4.86 | same | same |
+| batch2 notes / brands | 40.3 / 50.8 | same | same (signed start +7.27 / +3.98) |
+| DAI diff F1 / start | 77.3 / -9.31 | 77.3 / -9.31 | 77.3 / -9.31 |
+| DAI diff+supp F1 (TP/FP/FN) | 82.1 (23/4/6) | 92.9 (26/1/3) | **92.9 (26/1/3)** |
+| DAI diff+supp start s/abs, end s/abs, ≤1 s / ≤2 s | -0.72/11.47, -2.19/2.55 | -0.72/10.23, -5.36/6.35 | -0.72/10.23, -5.66/6.06, 38.5% / 51.9% |
+
+Per-genre DAI diff+supp F1: business 100, comedy 75, health 100, history 100, interviews 100, news 100,
+sports 75, true crime 100. No genre drops.
+
+## Experiment 20: owner-truth A/B for PR #7 (Muse review), 2026-11-29
+
+**Verdict: the sound-change edge movers (`PAD_SOUNDCHANGE_SNAP`, `_TRIM`, `_PODGUARD`) fail the TESTS.md A/B
+rule on owner truth.** On owner host-read edges they reproduce entry 19.
+
+**Data.**
+- The original owner-marked audio is not on the box. I downloaded Unsubscribe 286/287 from today's feed
+  (two downloads each). Their dynamic fills differ from the owner copy: Dick's/Priceline on 286, PayPal on 287.
+  - These copies share the clock of the historical A/B mp3s in `musicbed-repo-eval` (same slot positions,
+    within the aligner's ~3 s).
+- The owner marks (`owner_gt/parsed`, owner clock) were moved onto our clock by aligning the words of Muse's
+  transcript of the owner-marked copy with ours. Each edge uses the median offset of the 8 nearest matched
+  words; 55-194 matched words per edge (`eval/owner_ab/owner_mapped.json`).
+  - Offsets are piecewise constant, as expected: 286 runs -37.6 → -39.2 → -9.1 s; 287 runs -27.9 → -58.1 → -28.2 s.
+- Truth set: 17 owner ads.
+  - 10 host-read ads, at their mapped edges.
+  - 7 owner dynamic slots, with edges from our word gaps (our fills sit in the owner's slots).
+- The 5 blocks outside owner ads are the same in every config. All 5 are real ads present only in today's copy
+  (286 Priceline ~4845, 286 post-roll, 287 slots 3975/5276, 287 Estée Lauder end-roll), so they are not real FPs.
+
+**Repo-standard results.** Coverage ≥ 50%; edge stats are over both edges of matched ads.
+
+| config | recall | median | ≤1 s | ≤2 s | p90 | signed start / end |
+|---|---|---|---|---|---|---|
+| off | 16/17 | 3.59 | 28.1% | 43.8% | 20.0 | -4.63 / +4.92 |
+| snap | 16/17 | 4.43 | **18.8%** | 37.5% | 20.0 | -4.70 / +5.38 |
+| snap+trim | identical to snap (the trim never fired on 286/287) | | | | | |
+| snap+trim+podguard | 16/17 | 4.43 | 28.1% | 40.6% | 20.0 | -5.24 / +5.55 |
+| + pod merge strict (sc-pod3) | identical to podguard | | | | | |
+| pod merge strict only (no sound-change) | identical to off | | | | | |
+
+Split by ad type:
+- Host-read (10 ads): off has median 3.59 and 20% within 1 s. Snap: 4.43, 10%. Podguard: 4.43, 15%.
+- Dynamic (7 ads): off has median 6.39 and 41.7% within 1 s. Snap: 7.52, 33.3%. Podguard: 6.02, 50%.
+  The podguard gain is one edge out of 12.
+
+What the snap did, edge by edge:
+- Moved 8 owner edges and made 7 of them worse:
+  - Ridge start +0.3 → -4.6
+  - Manscaped start -6.9 → -11.8
+  - SuperPower end +3.3 → +8.2
+  - Perfect Jean end +11.1 → +14.1
+  - Poncho start -0.5 → +1.1
+  - 287 pre-roll start 0 → +4.0
+  - PayPal end -0.1 → -0.6
+- Made 1 better: NOBL start -25.6 → -22.7.
+
+On the 12 historical diff slots (aligner edges; `mb_slots_table.md`): off has median 6.53, 9.1% within 1 s and
+18.2% within 2 s. Snap has 6.99, 4.5% and 13.6%. Podguard has 6.99, 9.1% and 13.6%.
+
+**Change-point hit rate (entry-19 reconciliation).** Within 1 s of a true edge, with chance computed from the
+peak rate:
+
+| edges | ours (PCA log-mel, ±4 s) | entry-19-style (centroid/flatness/RMS step) |
+|---|---|---|
+| owner host-read, 20 edges | **0/20** (chance 8%) | 0/20 (chance 12%) |
+| owner dynamic slots with today's fills, 13 edges | 7/13 = 54% (chance 8%) | 6/13 = 46% |
+| – 287 PayPal fills | 5/5 | |
+| – 286 Priceline mid-rolls | 0/6 (no peak within 30 s) | |
+| DAI set, 24 diff-slot edges | 14/24 = 58% (chance 7%) | 5/24 = 21% (chance 10%) |
+| DAI supplemental baked/same-fill word edges | 23/54 = 43% (chance 6%) | |
+
+Why the DAI numbers and entry 19 differ:
+1. **The step depends on the creative, not on the feature.** The same entry-19-style features find a step at
+   46% of the slot edges in today's copies (PayPal fills), versus 1/14 on the owner copy's fills (Progressive /
+   Got Junk / Ozempic / Leaf Filter). Priceline mid-rolls step 0/6 with our features too. Some ad creatives are
+   loudness- and EQ-matched to the show and some are not, and the DAI set happens to contain many that are not.
+2. **Host-read baked ads have no splice.** Both feature sets hit 0/20 there, below chance. The snap can only
+   pull those edges onto an unrelated change, which is what the owner A/B shows.
+3. Tolerance: PR #7 reported within 2 s/5 s. At the repo's 1 s figure, the DAI edge gain is real (58% vs 7%
+   chance). On owner host-read edges it is zero.
+4. batch1/batch2 are synthetic splices, so steps exist there by construction and are not evidence. BLAB has no
+   audio.
+5. Caveat: on u287 the aligner's slot edges sit 2.5-3 s outside the word gaps, so DAI-diff GT edges may carry
+   about ±3 s of error on some feeds.
+
+**Recommendation.**
+- Drop `PAD_SOUNDCHANGE_SNAP`, `PAD_SOUNDCHANGE_TRIM` and `PAD_SOUNDCHANGE_PODGUARD` (repo rule: losers'
+  code is removed).
+- A "DAI-only" scope is not implementable on a single download. Nothing at detection time tells a DAI splice
+  from a host-read edge, and where the two-download diff exists, its slot edges are already used directly.
+- Keep the Exp 18 supplemental DAI GT (eval only).
+- Pod merge strict is text-only and independent of the sound-change curve. Without sound-change it gives:
+  - Owner truth: unchanged (it never fires on 286/287).
+  - DAI diff+supp: F1 82.1 → 87.7 (25/3/4), median edge 2.63 → 2.41, within 2 s 43.5 → 46.0%, within 1 s
+    28.3 → 26.0%. The newly matched breaks have loose edges.
+  - DAI diff: 77.3 → 75.6. The extra "FP" is Science Vs' real Chase+Zepbound pod.
+  - Gates: see the follow-up.
+  - Under the strict A/B rule, the 1 s drop on DAI diff+supp is a fail, unless the newly matched ads are
+    excluded from the edge comparison.
+
+**Not run.**
+- The SponsorBlock 25-episode set: only labels are available (`sponsorblock_25ep_107labels.json`). The audio and
+  transcripts are not on the box or on Drive.
+- Security Now 1101: only 6 detector-regression intervals. It is not owner truth and was not used.
+
+Scripts and outputs: `eval/owner_ab/`.
