@@ -4626,6 +4626,90 @@ this work and still awaits an owner decision. A
 non-empty-block resume test would strengthen coverage of the
 block-fingerprint skip, if wanted later.
 
+## 61. Grok PR #5 (boundary work) evaluated on repo data — DO NOT KEEP 2026-11-29
+
+PR #5 branch head `7a0a6828` (run_pipeline.py md5 `e6ffb6ea`, 9,620
+lines) evaluated with its default flags (gap-fill and word-less vote
+off, `EDGE_MIN_AD_LEN=15`) against the frozen 286/287 ground truth and
+the 25-episode SponsorBlock set. The baseline was reproduced exactly
+first in a fresh dir (all four paths identical to the frozen
+`sb_resumable.json`; live md5 `4231b091` asserted in the driver).
+Record: `sb_eval/ab/pr5_eval/` (NOTE.md, `run_sb_pr5.py`,
+`score_286_287_pr5.py`, `analyze_pr5_deltas.py`, `results/`).
+
+SponsorBlock set, 25 episodes / 107 labels:
+
+- detector: 0.757 (81/107), FP 37, median 4.8s, within-1s 26.5%, max
+  79.3s → **0.654 (70/107), FP 77, median 5.2s, within-1s 26.4%, max
+  143.8s**
+- detect-only: 0.738 (79), FP 31, median 4.7s, within-1s 27.2% →
+  **0.645 (69), FP 71, median 5.2s, within-1s 26.8%**
+- slot-flow: 0.738 (79), FP 38, median 4.7s, within-1s 27.2% →
+  **0.636 (68), FP 72, median 5.2s, within-1s 26.5%**
+- full: 0.757 (81), FP 44, median 4.8s, within-1s 26.5% → **0.645
+  (69), FP 78, median 5.2s, within-1s 26.1%**
+
+90th-percentile edge error 28.4s baseline on every path → 33.1–39.0s
+PR. Recall down 0.10 (allowance 0.02), FP up ~108% (allowance ~10%),
+median worse, within-1s flat-to-down — fails the A/B decision rule on
+all four conditions.
+
+286/287 owner truth, same conditions both sides: 286 8/9, 601.8/673s,
+over-mark 41s, FP 0 → 7/9, 600.8/673s, over-mark 51s, FP 0; 287 6/8,
+464.0/531s, over-mark 147s, FP 2 → 7/8, 476.4/531s, over-mark 158s,
+FP 2. Net 14/17 caught both; coverage +11.4s PR, over-mark +21s PR.
+Per-ad: NOBL 83.5%→79.7% (lost, PR block ends 3057 vs 3061); Leaf
+Filter 287 #1 79.0%→100% (gained, grow stage); Stop Box 89.1%→99.0%;
+Ghostbed end +23s worse. Got Junk 0% in both.
+
+What drives the SB failure is fragmentation: 15 labels lost, 4 gained.
+Single Security Now reads split into 2–3 pieces (Bitwarden 1099/1103,
+ThreatLocker 1097/1102, OutSystems 1097) — e.g. 1099 Bitwarden
+2156.5–2389.7 becomes three fragments, each under 50% of the label, so
+the label counts as missed AND each piece counts as a false block. The
+split stage over-firing (or grow failing to rejoin) explains the recall
+loss and most of the FP explosion together. Common-set edges are mixed,
+not a win: 55 better / 44 worse / 33 same. Snap/grow fixes some edges
+dramatically (77.3→0.5s, 75.1→1.1s) but breaks others just as hard
+(ai-slop start 3.9→143.8s, the 143.8s max). Floor violations: 16
+sub-30s blocks in the PR run vs 0 in baseline, mostly `edge:edge-ad`
+at the 15s floor — no floor re-check after snap/grow/split (the
+review's Q2, confirmed empirically). Plus one negative-start block:
+unsub-287 Progressive −0.4–53.3s, an invalid chapter start.
+
+xpromo: zero measurable effect. 0 xpromo candidates on the entire set,
+verified two ways (run-time instrumentation and the `merge_inputs`
+dump: 906 candidates, no `xpromo`, no `underwrite`). The `edge` method
+did fire (35 candidates). The xpromo policy question stays owner-only;
+this eval neither supports nor refutes it on repo data because the
+method never fires here.
+
+Caveat: the live 286/287 baseline has drifted from the frozen record.
+Today's live-code baseline is 8/9, 601.8s, 41s, 0 FP / 6/8, 464.0s,
+147s, 2 FP — not the frozen 7/9, 606.7s, 18s, 0 FP / 6/8, 463.0s,
+41s, 1 FP. The SB baseline reproduced exactly, so the SB comparison
+is airtight; the 286/287 comparison is a fair same-conditions delta.
+Drift causes established by diffing the Nov 9 code (`c621905`) against
+live: the M16 multi-word exact-equality change in `find_mentions` no
+longer matches hyphenated norm tokens `'-got'`/`'-junk.'`, so the Got
+Junk CTA never fires; a 287 RIDGE false block (4938–5014, 77s) exists
+in today's live run but not the frozen record; the voice method is
+unavailable now (`python_speech_features` not installed); the 286
+chunk cache carries 146 duplicate words (m13 dedup now removes them).
+Also found: unmodified `score_current.py` cannot run on this host
+today (`mutagen` absent everywhere; list-words trip live
+`_sorted_words` `set()`) — the driver used here applies the SB
+harness's own workarounds (read_chapters try/except, verified harmless
+since both mp3s carry zero ID3 chapters, and words→tuples),
+identically to both runs. The drift means the frozen 286/287 baselines
+no longer match live code — re-baselining the 286/287 record is open
+work.
+
+Verdict: DO NOT KEEP as a whole. Follow-up worth testing (not this PR
+as-is): isolating the snap/grow stages from the split stage and the
+edge floor, since snap/grow alone shows large genuine edge fixes on
+some labels.
+
 ## Earlier rejected ideas — one-line index
 
 These predate the test log and are covered in the README sections
