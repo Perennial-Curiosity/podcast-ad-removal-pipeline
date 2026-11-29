@@ -2320,3 +2320,21 @@ fails diff mode (−3.4 F1, +2 FP: the GT-blind Science Vs ad and the
 Athletic partial). Flag stays off; not proposed for merge. The useful
 part is the corroborator (grow) path; next would be grow-only mode plus
 a better partial rule.
+
+### Experiment 20c — rebased onto main (2026-12-04; no new numbers)
+
+PR #9 (`grok/repeat-ads`) was stacked on `grok/bumper-anchor`; main now
+has #5, #10, #11 (music-bed) and #12 (Exp 18/19 repeat-anchor, which
+superseded #8). This branch carries only #9's own three commits on top
+of main. One conflict, in `detect_ad_blocks`, where #9 widened the
+`_bumper_anchor_blocks` call (`PAD_BUMPER_ANCHOR or PAD_REPEAT_ADS`)
+and main added `_final_floor_recheck`. Resolution: anchor/repeat call,
+then the ported sound-change snap/trim, then the final floor re-check,
+so the re-check also covers blocks moved by this PR's stages.
+`PAD_REPEAT_ADS` stays off by default and the Exp 20 numbers above are
+unchanged (measured on the pre-rebase branch). Experiment 20 is the next
+free number on main (main ends at 19; 17 is reserved for the open
+sound-change PR #7). The PR #7 snap port in this commit still duplicates
+that PR's code; whichever of the two merges second will need to drop it.
+Flag-off check: see the PR body. Not proposed for merge (fails the
+TESTS.md rule, see 20b).
