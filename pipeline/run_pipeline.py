@@ -204,7 +204,7 @@ MUSICBED_ALIGN_S = 20.0
 # (Experiment 16: story shows with scored narration, e.g. Crime Junkie,
 # Throughline, have drier ads than content and switch it off).
 MUSICBED_MIN_LIFT = 0.25
-_MUSICBED_AUDIO_METHODS = ('voice', 'reverb', 'duplicate', 'wordless', 'musicbed', 'soundchange')
+_MUSICBED_AUDIO_METHODS = ('voice', 'reverb', 'duplicate', 'wordless', 'musicbed')
 # Sound-change edge snap (Experiment 17, OFF by default;
 # PAD_SOUNDCHANGE_SNAP=1). Per-second log-mel statistics (40 bands mean
 # and std + loudness + flatness; numpy only, no model, ~1-2 CPU-s per
@@ -224,20 +224,6 @@ SOUNDCHANGE_SNAP_OUT_S = 5    # outward search (growing a block)
 SOUNDCHANGE_PCT = 95.0
 SOUNDCHANGE_W = 4
 SOUNDCHANGE_DIMS = 24
-# Sound-change (novelty) vote (Experiment 17, OFF by default;
-# PAD_SOUNDCHANGE_VOTE=1). YAMNet's 1024-d embedding (the classifier's
-# pooled layer, read from the same TFLite run as the music-bed scores),
-# per-episode standardized, 24 PCA dims, 15 s smoothing; novelty =
-# distance from the episode median. Like the music-bed vote it is
-# corroboration only: a novel run that lines up with a text candidate
-# edge votes on that candidate, clipped to it, in episodes where text
-# candidates are clearly more novel than the rest.
-SOUNDCHANGE_VOTE = os.environ.get("PAD_SOUNDCHANGE_VOTE") == "1"
-SOUNDCHANGE_VOTE_PCT = 85.0
-SOUNDCHANGE_VOTE_MIN_S = 10
-SOUNDCHANGE_VOTE_MAX_S = 150
-SOUNDCHANGE_VOTE_ALIGN_S = 20.0
-SOUNDCHANGE_VOTE_MIN_LIFT = 0.20
 # Whisper threads: faster-whisper's own default is 4; never use every
 # core (8 threads on 8 vCPUs was slower and, with AMX on, corrupted).
 WHISPER_THREADS = int(os.environ.get("PAD_WHISPER_THREADS") or
@@ -3138,9 +3124,6 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         _mb = _method_musicbed
         candidates.extend([(s, e, l, 'musicbed') for s, e, l in
                            _mb(mp3_path, candidates)])
-    if SOUNDCHANGE_VOTE and mp3_path:
-        candidates.extend([(s, e, l, 'soundchange') for s, e, l in
-                           _method_soundchange(mp3_path, candidates)])
 
     if not candidates:
         if candidates_out is not None:
@@ -6154,7 +6137,6 @@ def _v4vish_near(nw, i, radius=40):
 
 _YAMNET = {}
 _SPEC = {}
-_YAMNET_EMB = {}
 
 
 def _spec_per_second(audio, sr=16000):
@@ -6272,114 +6254,6 @@ def _soundchange_snap_edges(blocks, mp3_path, curve=None):
         if (s2, e2) != (s, e):
             log(f"  sound-change snap {s:.1f}-{e:.1f}s -> {s2:.1f}-{e2:.1f}s ('{l}')")
         out.append((s2, e2, l))
-    return out
-
-
-def _yamnet_embedding_per_second(mp3_path):
-    """Per-second YAMNet 1024-d embedding (dequantized), or None."""
-    path = _yamnet_model_path()
-    if not path:
-        return None
-    try:
-        import numpy as np
-        if "interp" not in _YAMNET_EMB:
-            try:
-                from ai_edge_litert.interpreter import Interpreter
-            except ImportError:
-                from tflite_runtime.interpreter import Interpreter
-            it = Interpreter(path, num_threads=2,
-                             experimental_preserve_all_tensors=True)
-            it.allocate_tensors()
-            det = [d for d in it.get_tensor_details()
-                   if d["name"].endswith("layer28/reduce_mean")]
-            if not det:
-                return None
-            _YAMNET_EMB.update(interp=it, inp=it.get_input_details()[0]["index"],
-                               emb=det[0]["index"], q=det[0]["quantization"])
-        it = _YAMNET_EMB["interp"]
-        audio = _load_wav_f32(mp3_path)
-        n = len(audio) // 16000
-        out = np.zeros((n, 1024), dtype=np.float32)
-        sc, zp = _YAMNET_EMB["q"]
-        for k in range(n):
-            fr = audio[k * 16000:k * 16000 + 15600]
-            if len(fr) < 15600:
-                fr = np.pad(fr, (0, 15600 - len(fr)))
-            it.set_tensor(_YAMNET_EMB["inp"], np.ascontiguousarray(fr, dtype=np.float32))
-            it.invoke()
-            e = it.get_tensor(_YAMNET_EMB["emb"]).reshape(-1).astype(np.float32)
-            out[k] = (e - zp) * sc if sc else e
-        return out
-    except Exception as exc:
-        log(f"  sound-change vote: unavailable ({exc!r})")
-        return None
-
-
-def _novelty_per_second(emb):
-    """Distance from the episode's median sound (YAMNet embedding,
-    standardized, 24 PCA dims, 15 s smoothing)."""
-    import numpy as np
-    X = np.asarray(emb, dtype=np.float64)
-    n = len(X)
-    if n < 120:
-        return None
-    mu = X.mean(0)
-    sd = X.std(0) + 1e-6
-    Z = (X - mu) / sd
-    _, _, vt = np.linalg.svd(Z[::2], full_matrices=False)
-    P = Z @ vt[:SOUNDCHANGE_DIMS].T
-    cs = np.cumsum(np.vstack([np.zeros((1, P.shape[1])), P]), 0)
-    lo = np.clip(np.arange(n) - 7, 0, n)
-    hi = np.clip(np.arange(n) + 8, 0, n)
-    Ps = (cs[hi] - cs[lo]) / (hi - lo)[:, None]
-    return np.linalg.norm(Ps - np.median(Ps, 0), axis=1)
-
-
-def _method_soundchange(mp3_path, candidates, novelty=None):
-    """Weak vote: a run of unusual sound (_novelty_per_second above the
-    episode's SOUNDCHANGE_VOTE_PCT percentile) with an edge within
-    SOUNDCHANGE_VOTE_ALIGN_S of a text candidate it overlaps, in
-    episodes whose text candidates are clearly more novel than the rest.
-    Clipped to the text candidate: never moves a block edge outward."""
-    import numpy as np
-    text = [(s, e) for s, e, l, meth in candidates
-            if meth not in _MUSICBED_AUDIO_METHODS]
-    if not text:
-        return []
-    d = novelty
-    if d is None:
-        emb = _yamnet_embedding_per_second(mp3_path)
-        d = _novelty_per_second(emb) if emb is not None else None
-    if d is None:
-        return []
-    on = d > np.percentile(d, SOUNDCHANGE_VOTE_PCT)
-    lift = _musicbed_lift(on, text)
-    if lift is None or lift < SOUNDCHANGE_VOTE_MIN_LIFT:
-        log(f"  sound-change vote: off (lift {lift if lift is None else round(lift, 2)})")
-        return []
-    runs = []
-    n = len(on)
-    i = 0
-    while i < n:
-        if not on[i]:
-            i += 1
-            continue
-        j = i
-        while j < n and on[j]:
-            j += 1
-        if SOUNDCHANGE_VOTE_MIN_S <= j - i <= SOUNDCHANGE_VOTE_MAX_S:
-            runs.append((float(i), float(j)))
-        i = j
-    out = []
-    for rs, re_ in runs:
-        for cs, ce in text:
-            a, b = max(rs, cs), min(re_, ce)
-            if b - a < 8:
-                continue
-            if abs(rs - cs) <= SOUNDCHANGE_VOTE_ALIGN_S or abs(re_ - ce) <= SOUNDCHANGE_VOTE_ALIGN_S:
-                out.append((float(a), float(b), "sound-change"))
-                log(f"  sound-change vote {a:.0f}s-{b:.0f}s (run {rs:.0f}-{re_:.0f}s, text {cs:.0f}-{ce:.0f}s, lift {lift:+.2f})")
-                break
     return out
 
 
