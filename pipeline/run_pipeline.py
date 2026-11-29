@@ -181,6 +181,30 @@ WORDLESS_VOTE_MAX_S = 60.0
 # pair with reverb dry-islands) and pulled DAI starts early. Off by
 # default; PAD_WORDLESS_VOTE=1 re-enables it for ablations only.
 WORDLESS_VOTE = os.environ.get("PAD_WORDLESS_VOTE") == "1"
+# Music-bed vote (Experiment 16, OFF by default; PAD_MUSICBED_VOTE=1).
+# YAMNet (TFLite, 4 MB; ~3-5 CPU-s per audio hour plus ffmpeg decode)
+# scores music per second. A bed that switches on and off is
+# corroboration only: it votes only on a text-based candidate whose
+# edge it lines up with, clipped to that candidate (never widens a
+# block), never with audio-only votes, and is off for episodes with
+# music under most of the talk or whose text candidates are not
+# clearly more musical than the rest. Neutral on real DAI audio;
+# small gains on spliced batches (see EVAL_LOG Experiment 16). Needs
+# ai_edge_litert (or tflite_runtime) and the model at PAD_YAMNET_MODEL
+# or ~/.cache/podcast-ad-removal/yamnet.tflite; otherwise a no-op.
+MUSICBED_VOTE = os.environ.get("PAD_MUSICBED_VOTE") == "1"
+MUSICBED_THRESH = 0.3
+MUSICBED_EPISODE_MAX_SHARE = 0.30
+MUSICBED_MIN_S = 8
+MUSICBED_MAX_S = 150
+MUSICBED_EDGE_S = 8
+MUSICBED_ALIGN_S = 20.0
+# Per-episode calibration: the vote is enabled only when the episode's
+# text candidates carry clearly more music than the rest of the episode
+# (Experiment 16: story shows with scored narration, e.g. Crime Junkie,
+# Throughline, have drier ads than content and switch it off).
+MUSICBED_MIN_LIFT = 0.25
+_MUSICBED_AUDIO_METHODS = ('voice', 'reverb', 'duplicate', 'wordless', 'musicbed')
 # Whisper threads: faster-whisper's own default is 4; never use every
 # core (8 threads on 8 vCPUs was slower and, with AMX on, corrupted).
 WHISPER_THREADS = int(os.environ.get("PAD_WHISPER_THREADS") or
@@ -3077,6 +3101,10 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     candidates.extend([(s, e, l, 'xpromo') for s, e, l in _method_cross_promo(words, silences)])
     if WORDLESS_VOTE:
         candidates.extend([(s, e, l, 'wordless') for s, e, l in _method_wordless_gap(words, silences, mp3_path)])
+    if MUSICBED_VOTE and mp3_path:
+        _mb = _method_musicbed
+        candidates.extend([(s, e, l, 'musicbed') for s, e, l in
+                           _mb(mp3_path, candidates)])
 
     if not candidates:
         if candidates_out is not None:
@@ -3114,7 +3142,7 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
 
         def _artifact(l):
             p = _part(l)
-            return p in ('dry-island', 'voice-anomaly', 'history-prior') or \
+            return p in ('dry-island', 'voice-anomaly', 'history-prior', 'music-bed') or \
                 _re.fullmatch(r'duplicate-\d+', p) is not None
         for l in labels:
             if _artifact(l):
@@ -6084,6 +6112,134 @@ def _v4vish_near(nw, i, radius=40):
             return True
     return False
 
+
+
+_YAMNET = {}
+
+
+def _yamnet_model_path():
+    p = os.environ.get("PAD_YAMNET_MODEL") or os.path.join(
+        os.path.expanduser("~"), ".cache", "podcast-ad-removal", "yamnet.tflite")
+    return p if os.path.exists(p) else None
+
+
+def _music_per_second(mp3_path):
+    """Per-second max YAMNet score over music classes, or None."""
+    path = _yamnet_model_path()
+    if not path:
+        return None
+    try:
+        import numpy as np
+        if "interp" not in _YAMNET:
+            try:
+                from ai_edge_litert.interpreter import Interpreter
+            except ImportError:
+                from tflite_runtime.interpreter import Interpreter
+            it = Interpreter(path, num_threads=2)
+            it.allocate_tensors()
+            _YAMNET["interp"] = it
+            _YAMNET["in"] = it.get_input_details()[0]["index"]
+            _YAMNET["out"] = it.get_output_details()[0]["index"]
+            # AudioSet indices: Music, Musical instrument, Pop, Electronic,
+            # Ambient, Background, Theme, Jingle, Soundtrack music.
+            _YAMNET["cls"] = [132, 133, 211, 234, 241, 262, 263, 264, 265]
+        it = _YAMNET["interp"]
+        audio = _load_wav_f32(mp3_path)
+        n = len(audio) // 16000
+        out = np.zeros(n, dtype=np.float32)
+        cls = _YAMNET["cls"]
+        for k in range(n):
+            fr = audio[k * 16000:k * 16000 + 15600]
+            if len(fr) < 15600:
+                fr = np.pad(fr, (0, 15600 - len(fr)))
+            it.set_tensor(_YAMNET["in"], np.ascontiguousarray(fr, dtype=np.float32))
+            it.invoke()
+            out[k] = float(it.get_tensor(_YAMNET["out"])[0][cls].max())
+        return out
+    except Exception as exc:
+        log(f"  music-bed: unavailable ({exc!r})")
+        return None
+
+
+def _musicbed_runs(m):
+    """Runs where a music bed switches on and off (per-second scores)."""
+    import numpy as np
+    n = len(m)
+    if n == 0:
+        return []
+    # 3s median smoothing
+    sm = np.array([np.median(m[max(0, i - 1):i + 2]) for i in range(n)])
+    on = sm > MUSICBED_THRESH
+    if on.mean() > MUSICBED_EPISODE_MAX_SHARE:
+        return []  # music under most of the show: no contrast to use
+    runs = []
+    i = 0
+    while i < n:
+        if not on[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and (on[j] or (j + 2 < n and on[j + 1:j + 3].any())):
+            j += 1
+        if MUSICBED_MIN_S <= j - i <= MUSICBED_MAX_S:
+            pre = sm[max(0, i - MUSICBED_EDGE_S):i]
+            post = sm[j:j + MUSICBED_EDGE_S]
+            # onset/offset contrast: quiet before and after (episode
+            # edges count as contrast)
+            if (len(pre) == 0 or pre.mean() < MUSICBED_THRESH / 2) and \
+                    (len(post) == 0 or post.mean() < MUSICBED_THRESH / 2):
+                runs.append((float(i), float(j)))
+        i = j
+    return runs
+
+
+def _musicbed_lift(on, text):
+    """Music-on share inside the union of text candidates minus outside."""
+    import numpy as np
+    n = len(on)
+    tmask = np.zeros(n, dtype=bool)
+    for cs, ce in text:
+        tmask[max(0, int(cs)):min(n, int(ce) + 1)] = True
+    if tmask.sum() < MUSICBED_MIN_S or (~tmask).sum() < 60:
+        return None
+    return float(on[tmask].mean() - on[~tmask].mean())
+
+
+def _method_musicbed(mp3_path, candidates, scores=None):
+    """Weak vote: a music bed that switches on and off (onset and
+    offset contrast, _musicbed_runs) with an edge within
+    MUSICBED_ALIGN_S of a text candidate it overlaps, in episodes where
+    text candidates carry clearly more music than the rest
+    (MUSICBED_MIN_LIFT). The vote is clipped to the text candidate, so
+    it can confirm a candidate but never move a block edge outward."""
+    import numpy as np
+    text = [(s, e) for s, e, l, meth in candidates
+            if meth not in _MUSICBED_AUDIO_METHODS]
+    if not text:
+        return []
+    m = scores if scores is not None else _music_per_second(mp3_path)
+    if m is None or len(m) < 120:
+        return []
+    m = np.asarray(m, dtype=np.float32)
+    runs = _musicbed_runs(m)
+    if not runs:
+        return []
+    sm = np.array([np.median(m[max(0, i - 1):i + 2]) for i in range(len(m))])
+    lift = _musicbed_lift(sm > MUSICBED_THRESH, text)
+    if lift is None or lift < MUSICBED_MIN_LIFT:
+        log(f"  music-bed: off (lift {lift if lift is None else round(lift, 2)} < {MUSICBED_MIN_LIFT})")
+        return []
+    out = []
+    for rs, re_ in runs:
+        for cs, ce in text:
+            a, b = max(rs, cs), min(re_, ce)
+            if b - a < MUSICBED_MIN_S:
+                continue
+            if abs(rs - cs) <= MUSICBED_ALIGN_S or abs(re_ - ce) <= MUSICBED_ALIGN_S:
+                out.append((float(a), float(b), "music-bed"))
+                log(f"  music-bed {a:.0f}s-{b:.0f}s (run {rs:.0f}-{re_:.0f}s, text {cs:.0f}-{ce:.0f}s, lift {lift:+.2f})")
+                break
+    return out
 
 
 def _method_wordless_gap(words, silences, mp3_path=None, duration=None):

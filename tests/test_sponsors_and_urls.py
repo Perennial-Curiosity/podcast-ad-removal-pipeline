@@ -1209,3 +1209,40 @@ def test_url_window_not_thrown_past_long_wordless_gap():
     url_t = [w[0] for w in ad if "bamboohr" in w[2].lower()][0]
     segs = rp._method_url(words, [(pre[-1][1], ad[0][0])], None)
     assert any(s <= url_t <= e for s, e, _ in segs), segs
+
+
+def test_musicbed_runs_need_onset_offset_and_episode_contrast():
+    import pytest
+    np = pytest.importorskip("numpy")
+    m = np.zeros(600, dtype=np.float32)
+    m[100:160] = 0.8
+    assert rp._musicbed_runs(m) == [(100.0, 160.0)]
+    always = np.full(600, 0.8, dtype=np.float32)
+    assert rp._musicbed_runs(always) == []
+
+
+def test_musicbed_never_votes_without_text_candidate():
+    import pytest
+    np = pytest.importorskip("numpy")
+    m = np.zeros(600, dtype=np.float32)
+    m[100:160] = 0.8
+    assert rp._method_musicbed(None, [], scores=m) == []
+    audio_only = [(95.0, 165.0, "dry-island", "reverb")]
+    assert rp._method_musicbed(None, audio_only, scores=m) == []
+
+
+def test_musicbed_clips_to_text_and_self_calibrates():
+    import pytest
+    np = pytest.importorskip("numpy")
+    m = np.zeros(1200, dtype=np.float32)
+    m[300:360] = 0.8
+    out = rp._method_musicbed(None, [(310.0, 400.0, "acme", "cta")], scores=m)
+    assert out == [(310.0, 360.0, "music-bed")]
+    # music bed far from the text edges: no vote
+    assert rp._method_musicbed(None, [(200.0, 700.0, "acme", "cta")], scores=m) == []
+    # dry ad, scored content elsewhere: lift < threshold -> off
+    inv = np.zeros(1200, dtype=np.float32)
+    inv[100:160] = 0.8
+    inv[600:660] = 0.8
+    inv[900:960] = 0.8
+    assert rp._method_musicbed(None, [(110.0, 400.0, "acme", "cta")], scores=inv) == []
