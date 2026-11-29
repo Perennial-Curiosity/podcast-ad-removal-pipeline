@@ -198,6 +198,43 @@ MUSICBED_EPISODE_MAX_SHARE = 0.30
 MUSICBED_MIN_S = 8
 MUSICBED_MAX_S = 150
 MUSICBED_EDGE_S = 8
+# --- Ported from grok/sound-change (PR #7: Exp 17 snap/trim + pod guard only;
+# pod-merge NOT ported). Keep identical to that branch. ---
+# Sound-change edge snap (Experiment 17, OFF by default;
+# PAD_SOUNDCHANGE_SNAP=1). Per-second log-mel statistics (40 bands mean
+# and std + loudness + flatness; numpy only, no model, ~1-2 CPU-s per
+# audio hour plus the shared ffmpeg decode), standardized per episode
+# and reduced to 24 PCA dims. A change-point score compares the 4 s
+# before and after each second. A final block edge moves to the nearest
+# local change-point peak (inward within SOUNDCHANGE_SNAP_S, outward
+# within SOUNDCHANGE_SNAP_OUT_S) that is in the
+# episode's top (100 - SOUNDCHANGE_PCT)% -- a produced spot or a DAI
+# splice changes the sound abruptly, so the strongest nearby change is
+# usually the true edge. Edges with no strong change nearby are left
+# alone. DAI-diff: change peaks sit within 2 s of 62% of real ad starts
+# and 60% of ends (chance 4%).
+SOUNDCHANGE_SNAP = os.environ.get("PAD_SOUNDCHANGE_SNAP") == "1"
+SOUNDCHANGE_SNAP_S = 10       # inward search (shrinking a block)
+SOUNDCHANGE_SNAP_OUT_S = 5    # outward search (growing a block)
+SOUNDCHANGE_PCT = 95.0
+SOUNDCHANGE_W = 4
+SOUNDCHANGE_DIMS = 24
+# Sound-change start trim (Experiment 17b, OFF by default;
+# PAD_SOUNDCHANGE_TRIM=1). A block whose text-based start runs into
+# show talk is trimmed to a very strong change-point (episode top
+# 100 - SOUNDCHANGE_TRIM_PCT %) inside its first SOUNDCHANGE_TRIM_S
+# seconds, but only when the trimmed-off part has no ad-text evidence
+# (no URL, sponsor name, promo phrase or opening cue), so host-read and
+# same-fill ads that run up to an inserted slot are kept. Ends are not
+# trimmed (no gain in Experiment 17b).
+SOUNDCHANGE_TRIM = os.environ.get("PAD_SOUNDCHANGE_TRIM") == "1"
+# (PR #7 Exp 19 podguard) never snap an edge *inward* when the stretch it would cut off
+# carries ad-text evidence (the change point is then most likely the seam
+# between two ads of the same break, not the ad/content boundary).
+SOUNDCHANGE_PODGUARD = os.environ.get("PAD_SOUNDCHANGE_PODGUARD") == "1"
+SOUNDCHANGE_TRIM_S = 90
+SOUNDCHANGE_TRIM_PCT = 98.0
+SOUNDCHANGE_TRIM_MIN_S = 8
 # Repeat-anchor edges (Experiment 19, OFF by default; PAD_BUMPER_ANCHOR=1).
 # Finds audio that repeats exactly: within the episode (same ad aired
 # twice) and against other episodes of the same show (show bumpers /
@@ -230,6 +267,8 @@ BUMPER_MAX_LIBRARY = 6
 REPEAT_ADS = os.environ.get("PAD_REPEAT_ADS") == "1"
 REPEAT_AD_MIN_S = float(os.environ.get("PAD_REPEAT_AD_MIN", 15.0))
 REPEAT_AD_MAX_S = 180.0
+REPEAT_AD_CUE_BACK_S = 10.0
+REPEAT_AD_CUE_FWD_S = 15.0
 REPEAT_AD_MIN_EPS = int(os.environ.get("PAD_REPEAT_AD_MIN_EPS", 2))
 REPEAT_AD_GAP_S = float(os.environ.get("PAD_REPEAT_AD_GAP", 4.0))
 MUSICBED_ALIGN_S = 20.0
@@ -3827,7 +3866,21 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     # Repeat-anchor edges (Experiment 19, flag off by default).
     if BUMPER_ANCHOR or REPEAT_ADS:
         blocks = _bumper_anchor_blocks(mp3_path, sorted(blocks), words,
-                                       anchor=BUMPER_ANCHOR, repeat_ads=REPEAT_ADS)
+                                       anchor=BUMPER_ANCHOR, repeat_ads=REPEAT_ADS,
+                                       candidates=[(c[0], c[1]) for c in candidates],
+                                       nw=nw, silences=silences, sponsors=sponsors)
+    # PR #7 sound-change snap / trim (ported; flags off by default).
+    if (SOUNDCHANGE_SNAP or SOUNDCHANGE_TRIM) and mp3_path and blocks:
+        try:
+            _sc_curve = _soundchange_curve(_spec_per_second(_load_wav_f32(mp3_path)))
+        except Exception as exc:
+            log(f"  sound-change: unavailable ({exc!r})")
+            _sc_curve = None
+        if _sc_curve is not None and SOUNDCHANGE_SNAP:
+            blocks = _soundchange_snap_edges(sorted(blocks), mp3_path, curve=_sc_curve,
+                                             words=words, nw=nw, sponsors=sponsors)
+        if _sc_curve is not None and SOUNDCHANGE_TRIM:
+            blocks = _soundchange_trim_starts(sorted(blocks), _sc_curve, words, nw, sponsors)
 
     # Final length validation (M25): the same-label and brand-orphan
     # merges and the fragment growth / pod merge above can push a block past MAX_AD_LEN. Drop over-long
@@ -6152,6 +6205,173 @@ def _v4vish_near(nw, i, radius=40):
 
 
 
+_SPEC = {}
+
+
+def _spec_per_second(audio, sr=16000):
+    """Per-second log-mel statistics: 40-band log-mel mean and std over
+    25 ms / 10 ms frames, log RMS and log spectral flatness (82 dims)."""
+    import numpy as np
+    n = len(audio) // sr
+    if n < 1:
+        return np.zeros((0, 82), dtype=np.float32)
+    nfft = 512
+    if "fb" not in _SPEC:
+        def mel(f):
+            return 2595 * np.log10(1 + f / 700)
+
+        def imel(m):
+            return 700 * (10 ** (m / 2595) - 1)
+        pts = imel(np.linspace(mel(60), mel(7600), 42))
+        bins = np.floor((nfft + 1) * pts / sr).astype(int)
+        fb = np.zeros((40, nfft // 2 + 1), np.float32)
+        for i in range(40):
+            a, b, c = bins[i], bins[i + 1], bins[i + 2]
+            fb[i, a:b] = (np.arange(a, b) - a) / max(b - a, 1)
+            fb[i, b:c] = (c - np.arange(b, c)) / max(c - b, 1)
+        _SPEC["fb"] = fb
+        _SPEC["win"] = np.hanning(400).astype(np.float32)
+    fb, win = _SPEC["fb"], _SPEC["win"]
+    audio = np.concatenate([np.asarray(audio[:n * sr], np.float32),
+                            np.zeros(400, np.float32)])
+    lms, fls = [], []
+    for c in range(0, n, 60):  # 60 s chunks keep memory flat
+        k = min(n, c + 60) - c
+        seg = np.ascontiguousarray(audio[c * sr:(c + k) * sr + 240], dtype=np.float32)
+        nf = (len(seg) - 400) // 160 + 1
+        fr = np.lib.stride_tricks.as_strided(
+            seg, (nf, 400), (seg.strides[0] * 160, seg.strides[0])) * win
+        pw = np.abs(np.fft.rfft(fr, nfft)) ** 2 + 1e-10
+        lms.append(np.log(pw @ fb.T + 1e-8)[:k * 100])
+        fls.append((np.exp(np.mean(np.log(pw), 1)) / np.mean(pw, 1))[:k * 100])
+    lm = np.concatenate(lms)
+    fl = np.concatenate(fls)
+    m = lm.shape[0] // 100
+    lm = lm[:m * 100].reshape(m, 100, 40)
+    fl = fl[:m * 100].reshape(m, 100)
+    rms = np.sqrt(np.mean(np.asarray(audio[:m * sr], np.float32).reshape(m, sr) ** 2, 1) + 1e-12)
+    return np.concatenate([lm.mean(1), lm.std(1), np.log(rms)[:, None],
+                           np.log(fl.mean(1) + 1e-8)[:, None]], 1).astype(np.float32)
+
+
+def _soundchange_curve(feats):
+    """Change-point score per second: distance between the mean of the
+    SOUNDCHANGE_W seconds before and after, on per-episode standardized
+    PCA features (near-silent seconds excluded from the fit)."""
+    import numpy as np
+    X = np.asarray(feats, dtype=np.float64)
+    n = len(X)
+    W = SOUNDCHANGE_W
+    if n < 4 * W + 60:
+        return None
+    lr = X[:, 80]
+    keep = lr > np.percentile(lr, 10) - 0.5
+    mu = X[keep].mean(0)
+    sd = X[keep].std(0) + 1e-6
+    Z = (X - mu) / sd
+    _, _, vt = np.linalg.svd(Z[keep][::2], full_matrices=False)
+    P = Z @ vt[:SOUNDCHANGE_DIMS].T
+    cs = np.cumsum(np.vstack([np.zeros((1, P.shape[1])), P]), 0)
+    c = np.zeros(n)
+    t = np.arange(W, n - W)
+    c[W:n - W] = np.linalg.norm((cs[t] - cs[t - W]) - (cs[t + W] - cs[t]), axis=1) / W
+    return c
+
+
+def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, sponsors=None,
+                            guard=None):
+    """Move each block edge to the nearest strong change-point peak
+    (inward within SOUNDCHANGE_SNAP_S, outward within
+    SOUNDCHANGE_SNAP_OUT_S; see SOUNDCHANGE_SNAP). Never moves an
+    edge across a neighbouring block or shrinks a block below half
+    its length."""
+    import numpy as np
+    c = curve
+    if c is None:
+        try:
+            c = _soundchange_curve(_spec_per_second(_load_wav_f32(mp3_path)))
+        except Exception as exc:
+            log(f"  sound-change: unavailable ({exc!r})")
+            return blocks
+    if c is None:
+        return blocks
+    n = len(c)
+    th = np.percentile(c, SOUNDCHANGE_PCT)
+
+    guard = (SOUNDCHANGE_PODGUARD if guard is None else guard) and words is not None
+    variants = [v for sp in (sponsors or []) for v in sp.get('variants', [])]
+
+    def adish(t0, t1):
+        return (_adish_in_window(words, nw, t0, t1, variants)
+                or _window_has_strong_commercial(words, nw, t0, t1))
+
+    def snap(t, side):
+        # outward = earlier for a start, later for an end
+        back, fwd = ((SOUNDCHANGE_SNAP_OUT_S, SOUNDCHANGE_SNAP_S) if side == "start"
+                     else (SOUNDCHANGE_SNAP_S, SOUNDCHANGE_SNAP_OUT_S))
+        lo = max(0, int(round(t - back)))
+        hi = min(n, int(round(t + fwd)) + 1)
+        cand = [j for j in range(lo, hi)
+                if c[j] >= th and c[j] == c[max(0, j - 2):j + 3].max()]
+        if guard:
+            # an inward move must not cut off ad text
+            cand = [j for j in cand
+                    if not ((side == "start" and j > t + 0.5 and adish(t, j))
+                            or (side == "end" and j < t - 0.5 and adish(j, t)))]
+        if not cand:
+            return t
+        return float(min(cand, key=lambda j: abs(j - t)))
+
+    out = []
+    for i, (s, e, l) in enumerate(blocks):
+        s2, e2 = snap(s, "start"), snap(e, "end")
+        prev_e = out[-1][1] if out else -1.0
+        next_s = blocks[i + 1][0] if i + 1 < len(blocks) else float("inf")
+        if s2 < prev_e:
+            s2 = s
+        if e2 > next_s:
+            e2 = e
+        if e2 - s2 < max(5.0, 0.5 * (e - s)):
+            s2, e2 = s, e
+        if (s2, e2) != (s, e):
+            log(f"  sound-change snap {s:.1f}-{e:.1f}s -> {s2:.1f}-{e2:.1f}s ('{l}')")
+        out.append((s2, e2, l))
+    return out
+
+
+def _soundchange_trim_starts(blocks, curve, words, nw, sponsors):
+    """See SOUNDCHANGE_TRIM: move a block start inward to the strongest
+    change-point peak in its first SOUNDCHANGE_TRIM_S seconds when the
+    trimmed-off part carries no ad-text evidence. Keeps at least
+    max(15 s, half the block)."""
+    import numpy as np
+    c = curve
+    n = len(c)
+    th = np.percentile(c, SOUNDCHANGE_TRIM_PCT)
+    variants = [v for sp in (sponsors or []) for v in sp.get('variants', [])]
+    out = []
+    for blk in blocks:
+        s, e = blk[0], blk[1]
+        keep = max(15.0, 0.5 * (e - s))
+        lo = max(2, int(s + SOUNDCHANGE_TRIM_MIN_S))
+        hi = min(n - 2, int(s + SOUNDCHANGE_TRIM_S))
+        cand = []
+        for j in range(lo, hi):
+            if c[j] < th or c[j] != c[j - 2:j + 3].max() or e - j < keep:
+                continue
+            if (_adish_in_window(words, nw, s, j, variants)
+                    or _window_has_strong_commercial(words, nw, s, j)
+                    or _has_opening_cue(words, nw, s, j)):
+                continue
+            cand.append(j)
+        if cand:
+            j = max(cand, key=lambda k: c[k])
+            log(f"  sound-change trim start {s:.1f}s -> {j:.1f}s (end {e:.1f}s, '{blk[2]}')")
+            blk = (float(j),) + tuple(blk[1:])
+        out.append(blk)
+    return out
+
+
 _YAMNET = {}
 
 
@@ -6377,7 +6597,7 @@ def _repeat_ad_cue(text):
     return bool(_REPEAT_AD_URL.search(t))
 
 
-def _repeat_ad_blocks(words, runs, blocks, duration=None):
+def _repeat_ad_blocks(words, runs, blocks, duration=None, candidates=None, nw=None):
     """New blocks from audio that recurs in other episodes of the show
     (Experiment 20, PAD_REPEAT_ADS=1). Library runs are merged into
     segments; a segment becomes an ad block only if it is
@@ -6412,8 +6632,27 @@ def _repeat_ad_blocks(words, runs, blocks, duration=None):
                     log(f"  repeat-ad: grow {b[0]:.1f}-{b[1]:.1f}s -> {ns:.1f}-{ne:.1f}s")
                     blocks[i] = (round(ns, 2), round(ne, 2)) + tuple(b[2:])
             continue
-        log(f"  repeat-ad: {s:.1f}-{e:.1f}s ({len(srcs)} library eps)")
-        added.append((round(s, 2), round(e, 2), "repeat-ad"))
+        # A new block needs the whole ad, not a fragment of one (Exp 20b):
+        # either an opening cue at its start, or a text candidate it
+        # overlaps (then grow to that candidate). Otherwise drop it.
+        ns, ne, why = s, e, None
+        if nw is not None:
+            cues = _has_opening_cue(words, nw, s - REPEAT_AD_CUE_BACK_S, s + REPEAT_AD_CUE_FWD_S) or []
+            if cues:
+                ns, why = min(s, float(min(t for t, _ in cues))), "opening cue"
+        if why is None and candidates:
+            ov = [c for c in candidates
+                  if min(e, c[1]) - max(s, c[0]) >= 5 and c[1] - c[0] <= REPEAT_AD_MAX_S]
+            if ov:
+                ns, ne = min([s] + [c[0] for c in ov]), max([e] + [c[1] for c in ov])
+                why = "text candidate"
+        if why is None and (nw is not None or candidates is not None):
+            log(f"  repeat-ad: drop partial {s:.1f}-{e:.1f}s (no opening cue / text candidate)")
+            continue
+        if ne - ns > MAX_AD_LEN:
+            continue
+        log(f"  repeat-ad: {ns:.1f}-{ne:.1f}s ({len(srcs)} library eps, {why})")
+        added.append((round(ns, 2), round(ne, 2), "repeat-ad"))
     return sorted(blocks + added)
 
 
@@ -6448,7 +6687,8 @@ def _bumper_straddle_snap(blocks, runs, max_move=None):
     return out
 
 
-def _bumper_anchor_blocks(mp3_path, blocks, words=None, anchor=True, repeat_ads=False):
+def _bumper_anchor_blocks(mp3_path, blocks, words=None, anchor=True, repeat_ads=False,
+                          candidates=None, nw=None, silences=None, sponsors=None):
     if not mp3_path or not os.path.exists(mp3_path):
         return blocks
     try:
@@ -6460,7 +6700,24 @@ def _bumper_anchor_blocks(mp3_path, blocks, words=None, anchor=True, repeat_ads=
     if anchor:
         blocks = _bumper_straddle_snap(blocks, runs)
     if repeat_ads and words:
-        blocks = _repeat_ad_blocks(words, runs, blocks)
+        before = set((round(b[0], 2), round(b[1], 2)) for b in blocks)
+        blocks = _repeat_ad_blocks(words, runs, blocks, candidates=candidates, nw=nw)
+        new = [b for b in blocks if (round(b[0], 2), round(b[1], 2)) not in before]
+        if new and nw is not None:
+            # Exp 20b: repeat-run edges are acoustic and coarse; put new /
+            # grown blocks on a sentence/pause, then on the nearest strong
+            # sound change (PR #7 snap with its pod guard).
+            keep = [b for b in blocks if (round(b[0], 2), round(b[1], 2)) in before]
+            fixed = _snap_block_edges(words, nw, silences or [], sorted(new), sponsors or [])
+            try:
+                curve = _soundchange_curve(_spec_per_second(_load_wav_f32(mp3_path)))
+            except Exception as exc:
+                log(f"  repeat-ad: sound-change unavailable ({exc!r})")
+                curve = None
+            if curve is not None:
+                fixed = _soundchange_snap_edges(sorted(fixed), mp3_path, curve=curve, words=words,
+                                                nw=nw, sponsors=sponsors, guard=True)
+            blocks = sorted(keep + list(fixed))
     return blocks
 
 
