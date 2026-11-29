@@ -1651,3 +1651,129 @@ Verdict: neutral on real (DAI) audio, small gains on spliced batches,
 no gate regressions. Kept behind `PAD_MUSICBED_VOTE=1` (default off).
 Music beds do not help the #1 goal (boundaries) and need more real
 ground truth (more DAI shows) before turning on.
+
+## Experiment 18 — repeat-anchor edges from show bumpers and repeated ads (2026-11-29, flag OFF)
+
+Question (from Exp 16): show break music plays across DAI slot edges,
+so music on/off only matches 3% of ad starts. Does audio that repeats
+*exactly* — a show's own stings/outros/"stay tuned" lines, or the same
+ad copy aired in other episodes — give anchors that tighten ad edges?
+Branch `grok/bumper-anchor`, stacked on `grok/music-bed` (PR #6).
+
+Method (`PAD_BUMPER_ANCHOR=1`, numpy only): 8 kHz decode, 48-band
+log-mel at 5 Hz with per-episode median normalisation; 3 s windows,
+z-normalised; each 0.4 s query window's best correlation anywhere in
+another episode of the same show (and, optionally, in the same episode
+≥ 8 s away); runs of ≥ 3 queries with a constant lag (a diagonal in the
+similarity matrix) are repeats; same-lag runs are merged and their edges
+re-found from 0.2 s frame correlation (smoothed ≥ 0.45, mean ≥ 0.60,
+length ≥ 2.5 s). Library = up to 6 other episodes of the show, as
+`.npz` features (`PAD_BUMPER_LIBRARY` dir, optional
+`PAD_BUMPER_LIBRARY_WRITE=1` to add this episode) or a JSON map
+(`PAD_BUMPER_LIBRARY_MAP`). Eval library: 6 neighbouring feed episodes
+per DAI show (iTunes feed lookup); V4V / spliced hosts use the other
+raw host episodes of the same show.
+
+Edge rule (applied after the final `_snap_block_edges`): a repeat run
+that **straddles** a block edge moves it — mostly inside the block →
+ad copy, extend the edge to cover the run; mostly outside → show audio,
+trim the edge to exclude it. Runs wholly inside a block never move an
+edge (they would truncate a pod: Science Vs 2056 → 2041), moves are
+capped at 5 s, and no block is created or dropped.
+
+### What repeats near real ad edges (DAI, 24 interior GT edges)
+
+- Within one episode: almost nothing near edges (a show plays its sting
+  once per break). Exception: Prof G airs the same BambooHR spot in the
+  pre-roll and post-roll.
+- Across episodes: mostly **repeated ad copy** (one DAI campaign served
+  across a show's episodes: Indicator HubSpot r = 0.99, Science Vs,
+  Crime Junkie Mint Mobile, Athletic's Dell pre-roll at lag 0 in every
+  episode), then show audio: NPR's "Stay tuned for the following
+  announcements…" line (Up First 55.2, Throughline 203/1113) and the
+  Daily Show outro (repeat ends 1983.6 vs GT start 1983.8).
+- A repeat-run edge lies within 5 s of 10/24 interior GT edges
+  (chance, random shifts: 2.6/24), within 2 s of 8/24.
+- The big DAI start errors are **GT artifacts**, not detector errors:
+  earlier ads in the same break got the same fill in both downloads, so
+  the GT slot starts mid-break (Today Explained −84.7 s, Athletic
+  −35.4/−19.7, Science Vs −40.3 start and +27.3 end — the gap is ad copy
+  in the transcript). No acoustic anchor can move those toward this GT.
+  Only Prof G 647 (−19.9, show talk) and Radiolab end (−18.8) are real
+  large misses.
+
+### Boundary error on DAI (mb-v3 predictions, 34 matched edges)
+
+| variant | signed start | mean abs start | mean abs end | median abs | ≤ 2 s |
+|---|---|---|---|---|---|
+| base (PR #6, flag off) | −10.30 | 14.26 | 5.28 | 2.69 | 35% |
+| oracle: anchor nearest GT within 5 s of pred | −10.15 | 13.83 | 5.18 | 2.63 | 38% |
+| oracle within 40 s | −7.77 | 11.56 | 3.66 | 2.10 | 47% |
+| typed/nearest anchor snap (rejected) | −10.38…−9.61 | 14.17–14.92 | 5.29–6.65 | ≥ 2.64 | ≤ 35% |
+| straddle, self + library, ≤ 20 s (ba-v1) | −10.18 | 13.83 | 5.07 | 2.23 | 38% |
+| **straddle, library only, ≤ 5 s (kept)** | **−10.18** | **13.83** | **5.14** | **2.23** | **38%** |
+| same, 29 edges excluding the 5 GT-artifact edges: base → kept | +0.37 → +0.17 | 4.80 → 4.60 | 3.91 → 3.66 | 2.25 → 2.19 | 41% → 45% |
+
+Nine edges move: 7 closer to GT (Crime Junkie end −3.57 → −0.30, start
++4.50 → +1.90; Indicator end −2.0 → −1.4; Throughline 1110 +2.67 →
++2.20; Up First end −0.42 → −0.28; Athletic artifact start −35.4 →
+−30.7), 2 slightly worse (Daily Show start −0.31 → +0.40; Throughline
+205 −1.95 → −2.20) plus the Science Vs artifact end +27.3 → +28.8.
+By genre (mean abs start / end, base → kept): business 14.25/4.00 →
+14.25/3.80; comedy 0.31/0.71 → 0.40/0.71; health 20.72/13.78 →
+20.72/14.55 (artifact end); history 1.54/3.21 → 1.47/3.21; interviews
+unchanged; news 28.98/3.60 → 28.98/3.55; sports 27.53/2.02 →
+25.19/2.02; true crime 3.70/3.13 → 2.40/1.50. Coverage F1/recall
+unchanged in every genre.
+
+Within-episode repeats are off by default: in ba-v1 they grew V4V
+'duplicate' false-positive blocks (value4value 2905 → 2893, 3010 →
+2992, doerfelverse 2131 → 2146), V4V clean FP 1.71% → 1.81%. Offline,
+library-only ≤ 5 s changes one V4V block (pc20 +2.1 s).
+
+### Gates
+
+Run `ba-v2` (frozen copy of this commit, `PAD_BUMPER_ANCHOR=1`,
+library map for DAI + V4V + spliced; base = PR #6 with its flag off).
+
+| gate | base | ba-v2 | verdict |
+|---|---|---|---|
+| batch1 notes F1 (≥ 44.6) | 44.6 (27/23/44) +4.65 | 44.6 (27/23/44) +4.65 | pass (no change) |
+| BLAB 48 F1 (39.2) | 39.2 (39/25) | 39.2 (39/25) | pass (no audio → no-op) |
+| V4V clean FP | 1.71%, 1.11/h | 1.71%, 1.11/h | pass (pc20 block +2.1 s) |
+| snap diagnostic | 5.44/8.78/4.86 | 5.44/8.78/4.86 | pass (audio-less → no-op) |
+| DAI F1 / R / start | 77.3 / 100 / −10.30 | 77.3 / 100 / **−10.18**, all genres same F1 | pass |
+| DAI mean abs start / end, ≤ 2 s | 14.26 / 5.28, 35.3% | **13.83 / 5.14, 38.2%** | better |
+| batch2 notes F1 | 40.3 (24/20) +7.08 | 40.3 (24/20) +7.08 | pass (no change) |
+| batch2 brands F1 / start | 50.8 / +4.65 | 50.8 / +4.65 | pass (no change) |
+
+Spliced batches do not change: their ad clips are not in the host
+library, and the host episodes share no bumper with the splice points.
+(ba-v1, self-repeats on and 20 s moves: same as ba-v2 except DAI
+mean abs end 5.07 and V4V 1.81% → rejected.)
+
+### CPU (box, 1 thread, per audio hour)
+
+ffmpeg 8 kHz decode 5.8 s (shareable with the Whisper decode on
+device), features 0.8 s, each library episode ≈ 1.3 s (matrix product,
+scales with library length), self-match 0.8 s (if enabled). With a
+6-episode library ≈ 15 CPU-s per audio hour single-threaded
+(22 CPU-s/h measured with 4 BLAS threads under load). Library storage:
+float32 features ≈ 3.5 MB per audio hour (int8 would be ≈ 0.9 MB).
+
+### Verdict and next steps
+
+Real but small: anchors exist at 4× chance near true edges and are
+precise to ~0.2–2 s, but where they exist the text pipeline is already
+within a few seconds, and the large DAI start errors are GT artifacts.
+Kept behind `PAD_BUMPER_ANCHOR` (default off). Next: (1) a break-level
+GT for the DAI set (extend slots across adjacent same-fill ad copy) so
+start bias measures the detector, not the diff; (2) use cross-episode
+repeated ad copy as a *detector/corroborator* (Athletic Dell pre-roll,
+Indicator HubSpot are exact repeats inside text blocks) rather than
+only as an edge anchor; (3) build the per-show library in the app from
+already-processed episodes. Phone cost needs work: matching is
+~1.2e11 multiply-adds per audio hour per library hour (1.3 s on the
+box's AVX-512 BLAS, est. 10–20 s on a phone), so the port should cap
+the library, match only ±60 s around candidate edges (≈ 50× less), or
+use a peak-hash fingerprint instead.
