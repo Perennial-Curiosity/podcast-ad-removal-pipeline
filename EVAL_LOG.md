@@ -1837,7 +1837,21 @@ sports 44 → 40 (the Athletic 1449 partial), others unchanged. In diff
 mode: health 100 → 80 (Science Vs 126–269 is a real ad, but it is
 invisible to the diff key, so it scores as an FP), sports 57 → 50.
 
-GATES20_PLACEHOLDER
+### Gates (run `ra-v1`: `PAD_BUMPER_ANCHOR=1 PAD_REPEAT_ADS=1`, base = Exp 19 ba-v2)
+
+| gate | base (ba-v2) | ra-v1 | verdict |
+|---|---|---|---|
+| batch1 notes F1 | 44.6 (27/23/44) | 44.6 | pass (no change) |
+| BLAB 48 | 39.2 | 39.2 | pass (no audio → no-op) |
+| V4V clean FP | 1.71%, 1.11/h | 1.71%, 1.11/h | **pass, 0 new blocks** |
+| snap diagnostic | 5.44/8.78/4.86 | same | pass (no-op) |
+| DAI diff+supp (primary) | 82.1 (23/4/6), R 79.3 | **86.2 (25/4/4), R 86.2** | better; sports 44 → 40 |
+| DAI diff | 77.3 (17/10/0) | 73.9 (17/12/0) | **fails**: health 100 → 80 (GT-blind real ad), sports 57 → 50 |
+| batch2 notes / brands | 40.3 / 50.8 +4.65 | 40.3 / 50.8 +4.65 | pass (no change) |
+
+Not shippable as-is because of the sports drop (the Athletic 1449–1489
+partial block) and the drop in diff mode. The flag stays off. Diff
+mode loses one point for a real ad it cannot see (Science Vs).
 
 ### Cost
 
