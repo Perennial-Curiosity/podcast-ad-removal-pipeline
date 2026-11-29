@@ -2012,3 +2012,60 @@ Next:
    grow it to the text block, to fix partials like Athletic.
 3. Test with larger libraries (the app will have many episodes).
 4. Port the matching to a ±60 s / hash scheme for phones.
+
+### Experiment 20b and review fixes (Muse, PR #8; run `ra-v4`, 2026-11-29)
+
+Changes (all still behind `PAD_REPEAT_ADS`, default off):
+- **Floors.** `REPEAT_AD_MIN_S` 15 → 30 s (the heat-map floor). A new
+  block must reach 30 s after its cue / candidate extension (15 s within
+  `EDGE_MARGIN` of either end); growth never passes `MAX_AD_LEN`; after
+  the re-snaps any block pushed outside [floor, `MAX_AD_LEN`] goes back
+  to its pre-snap edges.
+- **Second vote.** The audio repeat (+ cue in its words) is one vote. A
+  new block also needs a text vote: an opening cue within −10/+15 s of
+  its start (start moves to the cue), or an overlapping heat-map
+  candidate (block grows to it and takes the candidate's label).
+  Otherwise the segment is dropped. Growing an existing block is
+  unchanged (corroborator use, entry-22 style).
+- **Label.** `repeat-ad` is in `_WEAK_ARTIFACT_NAMES`, the `_merge_slots`
+  artifact set and `GENERIC_AD_TITLES` (normalised `repeatad`), so the
+  chapter is plain "Muse Detected Ad" and the label is never ad identity.
+- **House plugs.** A segment whose words name a configured house plug
+  (`HOUSE_PLUGS` variants, also matched with spaces removed: Whisper
+  writes "pepper box") or a generic self-promo phrase (Patreon, "support
+  the show", merch) neither creates nor grows a block. Tests: a 287-style
+  Pepperbox read and a Patreon read.
+- **Edges.** New / grown blocks are re-snapped (`_snap_block_edges`,
+  then the PR #7 sound-change snap with its pod guard; ported here
+  without pod-merge, flags off for the global path).
+
+DAI (`ra-v4` = Exp 19 + Exp 20, base `ba-v3` = Exp 19):
+
+| GT mode | variant | cov F1 | P / R | TP/FP | median abs edge | within 1 s / 2 s | abs start / end | signed start / end |
+|---|---|---|---|---|---|---|---|---|
+| diff+supp | Exp 19 | 82.1 | 85.2 / 79.3 | 23/4 | 2.23 | 28% / 43% | 12.74 / 2.99 | −2.09 / −2.51 |
+| diff+supp | + Exp 20 | **86.2** | 86.2 / **86.2** | 25/4 | 2.41 | 26% / 42% | 11.97 / 5.86 | −2.17 / −4.62 |
+| diff | Exp 19 | 77.3 | 63.0 / 100 | 17/10 | 2.23 | 24% / 38% | 13.83 / 5.14 | −10.18 / −1.75 |
+| diff | + Exp 20 | 73.9 | 58.6 / 100 | 17/12 | 2.23 | 24% / 38% | 13.83 / 5.14 | −10.18 / −1.75 |
+
+Per genre (diff+supp): health 80 → 100, interviews 67 → 100, sports
+44 → 40. The re-snap did not help: Science Vs is now 132.8–269 (GT
+134–259); the Athletic partial is a 1431.9–1500 block via an overlapping
+text candidate, still < 50% of GT 1368–1482, so an FP. Batch1/2, BLAB and
+the snap diagnostic have no library (no-op). V4V: ra-v1 made 0 new
+blocks and every change here only removes or restricts, so unchanged.
+
+Owner GT (Unsubscribe 286/287, 12 dynamic slots; see Exp 19 and
+`eval/bumper_anchor/owner_unsub/`), Exp 20 alone vs base: recall 1.00 →
+1.00, FP 11 → 11, median 2.92 → 2.92, within 1 s 12.5% → 16.7% (the 287
+post-roll end grew 8209.6 → 8211.6, exactly the slot end), within 2 s
+12.5% → 12.5%. No new block on either episode; nothing at the 287
+Pepperbox plug (an in-conversation mention at ~6086 s on this copy, no
+repeat run there). Exp 19 + 20 = Exp 19.
+
+**Verdict: does not pass the TESTS.md rule** on DAI diff+supp (recall
++0.07 but median edge error 2.23 → 2.41 and within 1 s 28% → 26%), and
+fails diff mode (−3.4 F1, +2 FP: the GT-blind Science Vs ad and the
+Athletic partial). Flag stays off; not proposed for merge. The useful
+part is the corroborator (grow) path; next would be grow-only mode plus
+a better partial rule.
