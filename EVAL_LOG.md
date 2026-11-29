@@ -1469,3 +1469,97 @@ under a flat gate 6.
   once DAI truth marks stable ads (PayPal) and V4V plans come from
   clean text.
 - Never run two Whisper jobs at once on this box without the MKL guard.
+
+## Experiment 15 — port v5o + Exp 14 onto Muse's main (2026-11-29)
+
+Muse synced 74 commits to main (Nov 19–21: the 61-finding audit fix
+rounds, label rules, T2-N7 horizon + content gate, resumable runs,
+transcript cache identity). This entry ports `grok/gapfill-infra`
+(a822c7d = v5o detection + Exp 14 transcription guard) onto main
+94b2bfa as `grok/boundary-work-rebased`. A merge commit keeps the 14
+original commits; two follow-up commits fix interactions found by the
+gates. Note: the music-bed WIP is NOT in this branch (it moves to
+Experiment 16).
+
+### Conflict decisions (pipeline/run_pipeline.py, 15 hunks)
+
+- `load_model`: Muse's process-wide model cache (m4) + Grok's
+  `cpu_threads=WHISPER_THREADS` and first-run download fallback.
+- Transcript write: Muse's m13 sort/dedupe, atomic dump and A-audio
+  identity sidecar + Grok's optional gap-fill (off) and `gap_fill`
+  meta; config is Muse's `_current_transcribe_config()`.
+- `detect_ad_blocks` entry: Muse's m13 sort, then Grok's sponsor
+  sanitising + auto-sponsors.
+- Heat-map block floor: Grok's 15s edge floor for edge/underwrite
+  blocks + Muse's T2-N7 horizon content gate (`_CONTENT_METHODS`
+  unchanged — `xpromo`, `edge`, `underwrite` are not content methods
+  for the horizon gate).
+- Post-detection: Grok's snap / grow / pod-merge / split / refine,
+  then Muse's M25 MAX_AD_LEN drop runs last.
+- URL grouping: Grok's same-brand-stem grouping + Muse's M24 125s span
+  cap; Grok's prev-group clamp + Muse's M23/T2-N1 speech-side snap.
+- Brand-orphan: A/B'd (below). Kept Muse's M11 densest cluster, with
+  Grok's long-pause edge preference and Muse's M23 snap.
+- Crash handling: Muse's `_record_process_crash` + M26 feed regen,
+  plus Grok's traceback logging (module-level `import traceback`).
+- Removed a stale duplicate `_xep_part` (non-None-safe) that the
+  auto-merge left after Muse's m12 version and would have shadowed it.
+- Test fixture `test_url_groups_do_not_merge_different_brands`: the
+  10s Dell spot only survived the old snap-into-silence end; with M23
+  it is lengthened to a realistic >15s spot.
+
+### Follow-up fixes (found by the gates)
+
+1. **Bounded T2-N1 inside-pause snap** (`SNAP_INSIDE_MAX_PAUSE = 10s`,
+   URL and orphan windows only). `get_pauses` also returns long word
+   gaps (an untranscribed ad bed), and snapping a raw edge to the far
+   side of a 121s gap threw the URL out of its own window (batch2 p4v
+   89–144 dropped). Unit test added.
+2. **Orphan promotion counts in-window mentions only.** With one
+   orphan window per sponsor (M11), the episode-wide mention span made
+   "CTA near a mention" true almost everywhere and promoted the
+   Radiolab show-name orphan 66–162s (DAI interviews 50% → 40%).
+
+### Orphan A/B (both with merge + fix 1)
+
+| | densest (Muse M11) | groups (Grok 90s) |
+|---|---|---|
+| BLAB48 F1 | 39.0% (39/26) | 38.3% (40/34) |
+| batch2 brands F1 / start | 49.6% / +4.53s | 46.4% / +8.93s |
+| DAI F1 | 75.6% → 77.3% with fix 2 | 77.3% |
+
+Densest kept (also matches Muse's SB-set evidence, FP 40 → 59 for
+one-window-per-cluster).
+
+### Gates (same box, fresh venv; v5o reproduced exactly first)
+
+| Gate | v5o (old branch) | Muse main 94b2bfa | Final (da19c53) |
+|---|---|---|---|
+| batch1 notes cov. F1 | 44.3% (27/24) | 25.4% (15/32) | 44.6% (27/23), start +4.65s |
+| BLAB48 cov. F1 | 37.9% (40/36), start −5.14s | 8.2% (6/5) | 39.2% (39/25), start −2.44s |
+| V4V clean FP | 1.86% time, 1.00/h | 1.69% time, 1.17/h | 1.71% time, 1.11/h |
+| Snap after (mid/over/mixed) | 5.44/8.78/4.86s | n/a (no snap) | 5.44/8.78/4.86s |
+| DAI cov. F1 / recall / start | 77.3% / 100% / −10.57s | 19.4% / 17.6% / −6.60s | 77.3% / 100% / −10.30s, every genre = v5o |
+| batch2 notes cov. F1 | 43.0% (26/20) | 32.7% (18/17) | 40.3% (24/20) |
+| batch2 brands F1 / start | 48.8% / +7.85s | 45.0% / +4.78s | 50.8% / +4.65s |
+
+Muse main is scored through an eval shim that only adds
+`ensure_transcript` (pre-gap-fill words, same as the branch); without
+it main reads the gap-filled `transcript.json` and is not comparable.
+BLAB words carry `#` prefixes that only the branch's `norm_words`
+strips, so main's BLAB number understates it.
+
+### Gate verdicts
+
+- batch1, BLAB, snap, DAI: pass (DAI start bias moved toward 0).
+- V4V: FP time down; blocks/h up 1.00 → 1.11 because Muse's T2-N3
+  generic-label rule no longer merges `ad`-labelled FP pieces
+  (doerfelverse-76 2700–2911 → 3 blocks, p4v 1129–1211 and bowl
+  1970–2050 → 2 each); the argument-7 Walmart FP is gone.
+- batch2 notes: −2 TP (synth-013 2420–2469, synth-017 BambooHR). Both
+  reproduce on the OLD pipeline once words are sorted: the cached
+  pre-gap-fill batch2 transcripts are not time-ordered and v5o's hits
+  depended on that order. Muse's m13 sort is correct; these TPs were
+  artifacts. Re-transcribing batch2 cleanly is the fix.
+
+90 unit tests pass.
