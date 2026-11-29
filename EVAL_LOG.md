@@ -1651,3 +1651,93 @@ Verdict: neutral on real (DAI) audio, small gains on spliced batches,
 no gate regressions. Kept behind `PAD_MUSICBED_VOTE=1` (default off).
 Music beds do not help the #1 goal (boundaries) and need more real
 ground truth (more DAI shows) before turning on.
+
+## Experiment 17 — sound-change (acoustic novelty) detector (2026-11-29, flag OFF)
+
+Question: can "this stretch sounds unlike the episode's main content"
+find ads whether they are music-backed or dry (Crime Junkie), and do
+sound changes mark ad edges (boundaries are priority #1)? Branch
+`grok/sound-change`, stacked on `grok/music-bed` (PR #6). Scripts and
+caches: `eval_work/novelty/` (not committed, like Exp 16).
+
+Features per second (one ffmpeg decode): YAMNet 1024-d embedding (the
+`layer28/reduce_mean` tensor of the same 4.1 MB TFLite model, same
+inference as Exp 16), YAMNet 521 class scores, and 82-d log-mel stats
+(40-band mean + std, loudness, flatness; numpy only). Per episode:
+standardize, PCA-24.
+
+### Raw signal: level novelty (within-episode AUC, ad s vs other s)
+
+| set | emb dom / knn | scores dom / knn | log-mel dom / knn | emb median-dist 15 s | existing `voice` (MFCC 10 s, approx.) |
+|---|---|---|---|---|---|
+| DAI (A+B, 35 slots) | 0.70 / 0.69 | 0.65 / 0.58 | 0.74 / 0.73 | 0.77 | 0.81 |
+| batch1 spliced | 0.79 / 0.78 | 0.47 / 0.47 | 0.59 / 0.64 | 0.84 | 0.80 |
+| batch2 spliced | 0.78 / 0.80 | 0.53 / 0.47 | 0.72 / 0.77 | 0.84 | 0.82 |
+
+dom = distance to nearest main-content k-means cluster; knn = rarity.
+Per DAI genre (emb dom / log-mel dom / voice): sports 0.93/0.94/0.91,
+true crime (Crime Junkie) 0.93/0.95/0.94 (novelty works where the
+music-bed vote was inverted), health 0.85/0.88/0.84, comedy
+0.80/0.78/0.70, news 0.66/0.82/0.76, interviews 0.62/0.68/0.94,
+business 0.56/0.51/0.79, history (Throughline) 0.43/0.53/0.69.
+Spliced V4V hosts: doerfelverse (music show) 0.44-0.55. Level novelty
+is about as informative as the existing `voice` vote — little new.
+
+### Raw signal: change-points vs ad edges
+
+cp(t) = distance between the mean of the 4 s before and after t; peaks
+= top 30 local maxima per hour (chance of a peak within 2 s / 5 s of a
+random point: 4% / 9%). Episode-edge ads excluded.
+
+| set | feature | start ≤2 s / ≤5 s | end ≤2 s / ≤5 s |
+|---|---|---|---|
+| DAI (49 edges) | log-mel | **62% / 76%** | **60% / 85%** |
+| DAI | YAMNet emb | 7% / 31% | 15% / 25% |
+| DAI | YAMNet scores | 45% / 52% | 35% / 35% |
+| batch1 (133) | log-mel / emb | 13% / 13%, 31% / 37% | 22% / 26%, 49% / 55% |
+| batch2 (176) | log-mel / emb | 23% / 27%, 42% / 46% | 26% / 32%, 29% / 40% |
+
+On real DAI audio the splice is an abrupt spectral change that the
+cheap log-mel statistics find (Up First, Throughline, Crime Junkie,
+Today Explained starts 75-100% within 2 s); YAMNet's 1 s embedding is
+too smooth for edges. Spliced batches use crossfades and are weaker.
+
+### Variants (gates; base = PR #6 flag off = PR #5)
+
+- **Novelty vote** (emb median-distance, runs above the episode p85
+  aligned with a text candidate edge, clipped to it, per-episode lift
+  >= 0.20; music-bed v3 design): DAI 77.3 -> 75.6 (news 75 -> 66.7),
+  V4V 1.71% -> 1.86%, 1.11 -> 1.22/h, batch1 44.6 -> 44.3. Rejected
+  and removed.
+- sc-v1 snap, symmetric ±10 s: edges better everywhere, but V4V
+  1.71% -> 1.74% (FP ends grown 3-7.5 s on moefactz, p4v). Replaced.
+- **sc-v3 snap (kept, `PAD_SOUNDCHANGE_SNAP=1`, default off)**: after
+  the pause snap, each final block edge moves to the nearest log-mel
+  change-point peak in the episode's top 5%, searching 10 s inward and
+  5 s outward; no move across a neighbour or below half the block.
+
+| gate | PR #6 base | sc-v3 | verdict |
+|---|---|---|---|
+| batch1 notes F1 | 44.6 (27/23/44) +4.65 | 44.6 (27/23/44) +4.17 | pass |
+| BLAB48 F1 | 39.2 | 39.2 | pass (no audio → no-op) |
+| V4V clean FP | 1.71%, 1.11/h | 1.71%, 1.11/h | pass |
+| snap diagnostic | 5.44/8.78/4.86 | 5.44/8.78/4.86 | pass (no audio → no-op) |
+| DAI F1/R/start | 77.3/100/−10.30 | 77.3/100/**−9.43**, all genres same | pass |
+| batch2 notes F1 | 40.3 | 40.3 (start +7.08 → +8.08, mean abs 14.83 → 13.76) | neutral |
+| batch2 brands F1 / start | 50.8 / +4.65 | 50.8 / +4.94 (mean abs 10.82 → 9.63) | neutral (signed +0.29 s, abs −1.2 s) |
+
+Edge accuracy (all matched edges, ≤2 s / ≤5 s): DAI 35/68% → 44/71%
+(end bias −2.08 → −1.67 s), batch1 26/43% → 28/44%, batch2 notes
+27/54% → 31/60%, batch2 brands 23/47% → 29/52%. F1 is unchanged by
+design (it only moves edges, never creates or drops blocks).
+
+CPU: log-mel stats 1.2-1.4 CPU-s per audio hour, change curve 0.02 s,
+no model (0 MB); shares the ffmpeg 16 kHz decode (3.5-6.6 CPU-s/h,
+Exp 16). YAMNet + embedding read 3.1 CPU-s/h (only for the rejected
+vote). Phone estimate: well under 1 minute per audio hour.
+
+Verdict: change-points are the first audio cue that helps the #1 goal
+on real ads. Kept behind a flag pending Muse's hand-marked episodes
+and more DAI shows; the large DAI start errors (−10 s) come from text
+over-extension (blocks starting 20-80 s early), which a ±10 s snap
+cannot fix — next step is using strong change-points to trim those.
