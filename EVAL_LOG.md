@@ -1838,6 +1838,11 @@ use a peak-hash fingerprint instead.
   longer than `MAX_AD_LEN` (M25 would drop it). Replaces the old 10 s
   guard. Tests cover both. Re-run `ba-v3` on DAI: identical to ba-v2 in
   both GT modes (no move on this set ever hit the floor or ceiling).
+  DAI diff+supp, flag off → Exp 19 (both re-run on this head): F1 82.1 →
+  82.1, median abs edge 2.63 → 2.23, within 1 s 28.3% → 28.3%, within
+  2 s 43.5% → 43.5%, abs start 12.33 → 12.74, abs end 2.99 → 2.99,
+  signed end −2.83 → −2.51 (passes the rule; abs start is slightly worse:
+  one start grows onto same-fill copy).
 - **Reproducibility.** `eval/bumper_anchor/build_library.py` builds a
   show library (files or `--feed`); research scripts read paths from
   `_paths.py` (`PAD_EVAL_WORK`, `PAD_DATASET`); the diff+supp DAI key
