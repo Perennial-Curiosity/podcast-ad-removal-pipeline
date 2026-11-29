@@ -1651,3 +1651,53 @@ Verdict: neutral on real (DAI) audio, small gains on spliced batches,
 no gate regressions. Kept behind `PAD_MUSICBED_VOTE=1` (default off).
 Music beds do not help the #1 goal (boundaries) and need more real
 ground truth (more DAI shows) before turning on.
+
+### Experiment 16 addendum — Muse review conditions (2026-11-29)
+
+**Repo-standard numbers** (TESTS.md decision rule: recall, FP blocks,
+median |edge error|, % of edges within 1 s / 2 s, p90 |edge error|,
+signed mean start/end; a block matches a label at ≥ 50% coverage).
+Base = PR #5 (fix2-densest), flag on = v3 above.
+
+| set | recall | FP | median | ≤1 s | ≤2 s | p90 | signed start / end |
+|---|---|---|---|---|---|---|---|
+| batch1 base | 0.38 (27/71) | 3 | 5.83 | 18.5% | 25.9% | 41.9 | +4.65 / −4.21 |
+| batch1 vote | 0.39 (28/71) | 4 | 5.74 | 17.9% | 26.8% | 41.6 | +4.53 / −4.19 |
+| batch2 notes base | 0.32 (24/75) | 6 | 4.46 | 12.5% | 27.1% | 38.7 | +7.08 / +1.77 |
+| batch2 notes vote | 0.33 (25/75) | 6 | 4.23 | 14.0% | 28.0% | 38.3 | +6.78 / +1.61 |
+| batch2 brands base | 0.41 (31/75) | 7 | 5.69 | 14.5% | 22.6% | 43.5 | +4.65 / −1.17 |
+| batch2 brands vote | 0.43 (32/75) | 7 | 5.63 | 15.6% | 23.4% | 42.7 | +4.49 / −1.20 |
+| DAI diff (17) base = vote | 1.00 | 10 | 2.68 | 20.6% | 35.3% | 25.0 | −10.30 / −2.08 |
+| DAI + hidden-ad key (46) base = vote | 0.57 | 1 | 2.85 | 26.9% | 38.5% | 29.0 | −12.51 / +3.63 |
+| BLAB 48 base = vote (no audio) | 0.29 | 9 | 5.89 | 25.6% | 30.8% | 43.6 | −2.44 / +1.21 |
+| Unsubscribe 286+287 base = vote | 1.00 (12/12) | 11 | 2.92 | 12.5% | 12.5% | 22.2 | −12.42 / +1.97 |
+
+Decision rule: batch2 notes and brands pass (median better, ≤1 s up, FP
+flat, recall +1). batch1 fails on the letter: ≤1 s 18.5 → 17.9% (the new
+TP has a 3.7 s end) and FP 3 → 4 (one 36 s block). Everything with real
+audio (DAI, Unsubscribe) is identical block for block. Verdict per
+TESTS.md: **mixed / borderline**; the vote stays off.
+
+**Unsubscribe 286/287:** the owner's marks in
+`eval/groundtruth/owner_partial.json` are for the owner's own download;
+DAI fills differ per download (fresh copies differ in SHA and length,
+and the slots sit 30–48 s later than the owner's on this clock), so the
+owner times cannot be scored against a new copy. Fresh A/B copies were
+downloaded from the Megaphone feed on 2026-11-29, diffed with the DAI
+aligner (6 slots each: pre-roll, 4 mid-rolls, post-roll; the first 4 /
+first 3 match the owner's marked dynamic slots in order and spacing)
+and scored as DAI-diff truth. FPs there are mostly the show's host-read
+sponsor reads (GhostBed, Manscaped, …), which DAI-diff cannot see. The
+vote turned itself off on 286 (lift +0.12) and fired three times on 287
+(lift +0.25), always inside blocks the text detectors already had: zero
+block changes on either episode.
+
+**SponsorBlock 25-episode set:** its episode list, labels and
+transcripts are not in this repo (TESTS.md: local working files stay
+in the local copy) and are not on Grok's box, so it was not run here.
+
+**Model:** `pipeline/fetch_yamnet.py` downloads the exact model used in
+every Experiment 16 run (MediaPipe bucket, SHA-256 4d8b4a53…, verified
+equal to the evaluated file) to `~/.cache/podcast-ad-removal/
+yamnet.tflite` or `$PAD_YAMNET_MODEL`. With the flag on but no model or
+runtime, the pipeline now logs once and the vote is a no-op.
