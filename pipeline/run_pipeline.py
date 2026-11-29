@@ -6381,7 +6381,17 @@ def _bumper_straddle_snap(blocks, runs, max_move=None):
                         ne = max(ne, re_)
                 elif e - rs <= W:
                     ne = min(ne, rs)
-        if ne - ns < 10:
+        # Floor/ceiling re-check (Muse, PR #8): the anchor runs after
+        # the 30 s heat-map / 45 s single-method floors, so it must not
+        # trim a block below HEATMAP_MIN_AD_LEN (a block already shorter,
+        # e.g. a 15-30 s edge spot, may not shrink further) nor grow one
+        # past MAX_AD_LEN (M25 would then drop the whole block).
+        # Either way the pre-anchor edges are restored.
+        if (ne - ns < min(HEATMAP_MIN_AD_LEN, e - s)
+                or ne - ns > max(MAX_AD_LEN, e - s)):
+            if (ns, ne) != (s, e):
+                log(f"  bumper-anchor: {s:.1f}-{e:.1f}s kept "
+                    f"({ns:.1f}-{ne:.1f}s would break the length floor/ceiling)")
             ns, ne = s, e
         if (ns, ne) != (s, e):
             log(f"  bumper-anchor: {s:.1f}-{e:.1f}s -> {ns:.1f}-{ne:.1f}s")

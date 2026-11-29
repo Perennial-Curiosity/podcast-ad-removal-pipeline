@@ -1,4 +1,4 @@
-exec(open('snap_sim.py').read().replace("\nrun_all()\n", "\n"))
+exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'snap_sim.py')).read().replace("\nrun_all()\n", "\n"))
 import itertools
 def straddle_snap(blocks, rs, W, ext=True, trim=True, min_in=0.5):
     out = []

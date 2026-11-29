@@ -1,6 +1,6 @@
 """Pipeline's _bumper_runs + _bumper_straddle_snap applied to mb-v3 DAI predictions."""
 import json, os, sys, time
-sys.path.insert(0, '/workspace/pad-bumper/pipeline')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _paths import *  # noqa
 import run_pipeline as rp
 LIBMAP = sys.argv[1]; sys.argv = sys.argv[:1]
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'snap_sim.py')).read().replace("\nrun_all()\n", "\n").replace("if __name__ == '__main__':", "if False:"))

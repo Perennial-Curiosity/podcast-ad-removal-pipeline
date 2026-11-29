@@ -1,8 +1,8 @@
 """Show library for V4V hosts + spliced batches: other episodes of the same show (raw host audio)."""
 import json, os, sys, glob, time
-sys.path.insert(0, '/workspace/pad-bumper/pipeline')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _paths import *  # noqa
 import numpy as np, run_pipeline as rp
-H = os.path.dirname(os.path.abspath(__file__)); DATA = '/workspace/pad-dataset/data'
+H = BUMPER; DATA = DATASET
 man = json.load(open(DATA + '/hosts/manifest.json'))
 os.makedirs(H + '/lib_hosts', exist_ok=True)
 feat = {}

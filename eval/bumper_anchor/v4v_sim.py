@@ -1,12 +1,12 @@
 """Apply the straddle snap offline to fix2-densest V4V blocks; report added/removed seconds."""
 import json, os, sys, re, ast
-sys.path.insert(0, '/workspace/pad-bumper/pipeline')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _paths import *  # noqa
 import run_pipeline as rp
 rp.log = lambda *a, **k: None
-os.environ['PAD_BUMPER_LIBRARY_MAP'] = os.path.dirname(os.path.abspath(__file__)) + '/libmap_all.json'
-man = {h['id']: h for h in json.load(open('/workspace/pad-dataset/data/hosts/manifest.json'))}
+os.environ['PAD_BUMPER_LIBRARY_MAP'] = os.path.join(BUMPER, 'libmap_all.json')
+man = {h['id']: h for h in json.load(open(os.path.join(DATASET, 'hosts/manifest.json')))}
 rows = {}
-for l in open('/workspace/podcast-ad-removal-pipeline/eval_work/rebase_gates/fix2-densest/v4v.log'):
+for l in open(os.path.join(EVAL_WORK, 'rebase_gates/fix2-densest/v4v.log')):
     m = re.match(r"^(\S+) (\{'n_blocks'.*?\}) (\[.*\])$", l.strip())
     if m and m.group(1) in man: rows[m.group(1)] = ast.literal_eval(m.group(3))
 cache = {}

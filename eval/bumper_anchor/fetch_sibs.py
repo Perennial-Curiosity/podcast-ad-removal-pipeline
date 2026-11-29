@@ -1,4 +1,5 @@
 import json, urllib.request, urllib.parse, re, os, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _paths import *  # noqa
 import xml.etree.ElementTree as ET
 SHOWS = {
  'indicator-is-it-time-to-reconsider-the-adjustable': 'The Indicator from Planet Money',
@@ -12,8 +13,8 @@ SHOWS = {
  'the-athletic-football-show-josh-allen-carson-wentz-wear-down-vikings-defense-bil': 'The Athletic Football Show',
  'crime-junkie-update-the-sodder-children': 'Crime Junkie',
 }
-gt = json.load(open('/workspace/podcast-ad-removal-pipeline/eval_work/real_audio_gt/dai/gt/gt.json'))
-OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sibs'); os.makedirs(OUT, exist_ok=True)
+gt = json.load(open(os.path.join(DAI, 'gt/gt.json')))
+OUT = os.path.join(BUMPER, 'sibs'); os.makedirs(OUT, exist_ok=True)
 UA = {'User-Agent': 'Mozilla/5.0 podcast-ad-eval'}
 def get(u):
     return urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=60).read()

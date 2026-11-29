@@ -1,9 +1,10 @@
 """Repeat-run anchors per DAI episode: within-episode + cross-episode (siblings)."""
 import json, os, sys, numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _paths import *  # noqa
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import repeats as R
-H = os.path.dirname(os.path.abspath(__file__))
-D = '/workspace/podcast-ad-removal-pipeline/eval_work/real_audio_gt/dai'
+H = BUMPER
+D = DAI
 gt = json.load(open(D + '/gt/gt.json'))
 sibs = json.load(open(H + '/sibs/sibs.json'))
 os.makedirs(H + '/cache', exist_ok=True)

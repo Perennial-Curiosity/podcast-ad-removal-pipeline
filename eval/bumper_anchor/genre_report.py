@@ -1,5 +1,5 @@
 import json, os, sys
-sys.path.insert(0, '/workspace/pad-bumper/pipeline')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _paths import *  # noqa
 import run_pipeline as rp
 LIBMAP = sys.argv[1]; sys.argv = sys.argv[:1]
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'snap_sim.py')).read().replace("\nrun_all()\n", "\n").replace("if __name__ == '__main__':", "if False:"))
@@ -7,7 +7,7 @@ os.environ['PAD_BUMPER_LIBRARY_MAP'] = LIBMAP
 rp.log = lambda *a, **k: None
 base = {sl: [(b[0], b[1]) for b in pred[sl]['blocks']] for sl in slugs}
 sb = {sl: [tuple(b[:2]) for b in rp._bumper_straddle_snap(base[sl], rp._bumper_runs(gtj[sl]['audio']))] for sl in slugs}
-json.dump(sb, open(os.path.dirname(os.path.abspath(__file__)) + '/snapped_' + os.path.basename(LIBMAP), 'w'))
+json.dump(sb, open(BUMPER + '/snapped_' + os.path.basename(LIBMAP), 'w'))
 # artifact edges (same-fill ad copy between pred and GT edge, checked by transcript): exclude for "real error" view
 ART = {('today_explained-elon-takes-the-l', 's', 1665.4), ('the-athletic-football-show-josh-allen-carson-wentz-wear-down-vikings-defense-bil', 's', 1953.5),
        ('the-athletic-football-show-josh-allen-carson-wentz-wear-down-vikings-defense-bil', 's', 19.7),

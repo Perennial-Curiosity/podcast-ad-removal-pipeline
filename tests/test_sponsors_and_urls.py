@@ -1262,6 +1262,19 @@ def test_bumper_straddle_snap_extends_ad_copy_and_trims_show_audio():
     assert rp._bumper_straddle_snap([(100.0, 200.0)], [(90.0, 130.0, 0.9)]) == [(100.0, 200.0)]  # > 5 s cap
 
 
+def test_bumper_straddle_snap_respects_length_floor_and_ceiling():
+    # Trimming a 33 s block to 29 s would break the 30 s heat-map floor:
+    # pre-anchor edges are restored.
+    assert rp._bumper_straddle_snap([(100.0, 133.0)], [(80.0, 104.0, 0.9)]) == [(100.0, 133.0)]
+    # A block already under the floor (an edge spot) may grow ...
+    assert rp._bumper_straddle_snap([(0.0, 20.0)], [(15.0, 24.0, 0.9)]) == [(0.0, 24.0)]
+    # ... but never shrink further.
+    assert rp._bumper_straddle_snap([(0.0, 20.0)], [(-3.0, 1.0, 0.9)]) == [(0.0, 20.0)]
+    # Growing past MAX_AD_LEN would make M25 drop the block: restored.
+    L = rp.MAX_AD_LEN
+    assert rp._bumper_straddle_snap([(100.0, 98.0 + L)], [(97.0, 130.0, 0.9)]) == [(100.0, 98.0 + L)]
+
+
 def test_bumper_runs_find_a_repeated_sting():
     import numpy as np
     rng = np.random.default_rng(0)

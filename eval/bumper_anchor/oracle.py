@@ -1,6 +1,7 @@
-import json, sys, numpy as np
-H = '/workspace/podcast-ad-removal-pipeline/eval_work/bumper'
-D = '/workspace/podcast-ad-removal-pipeline/eval_work/real_audio_gt/dai'
+import json, os, sys, numpy as np
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _paths import *  # noqa
+H = BUMPER
+D = DAI
 gt = json.load(open(D + '/gt/gt.json'))
 runs = json.load(open(H + '/runs_dai_v2.json'))
 pred = json.load(open(D + '/results/mb-v3_predictions.json'))

@@ -1,9 +1,9 @@
 import json, sys, os, random, numpy as np
 from collections import defaultdict
-sys.path.insert(0, '/workspace/pad-bumper/eval')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _paths import *  # noqa
 from score_segments import score_episode, aggregate, load_generic_gt
-H = os.path.dirname(os.path.abspath(__file__))
-D = '/workspace/podcast-ad-removal-pipeline/eval_work/real_audio_gt/dai'
+H = BUMPER
+D = DAI
 gtr = load_generic_gt(D + '/gt/gt.json'); gtj = json.load(open(D + '/gt/gt.json'))
 RUNS = sys.argv[1] if len(sys.argv) > 1 else H + '/runs_dai_v2.json'
 PRED = sys.argv[2] if len(sys.argv) > 2 else D + '/results/mb-v3_predictions.json'

@@ -1,9 +1,9 @@
 """Feature library (pipeline's own _bumper_features) for DAI siblings + map JSONs."""
 import json, os, sys, glob, time
-sys.path.insert(0, '/workspace/pad-bumper/pipeline')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _paths import *  # noqa
 import numpy as np, run_pipeline as rp
-H = os.path.dirname(os.path.abspath(__file__))
-gt = json.load(open('/workspace/podcast-ad-removal-pipeline/eval_work/real_audio_gt/dai/gt/gt.json'))
+H = BUMPER
+gt = json.load(open(os.path.join(DAI, 'gt/gt.json')))
 sibs = json.load(open(H + '/sibs/sibs.json'))
 maps = {2: {}, 6: {}}; cpu = {}
 for slug, v in sibs.items():

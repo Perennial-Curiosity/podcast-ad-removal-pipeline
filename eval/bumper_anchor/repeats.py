@@ -4,6 +4,7 @@ Log-mel 32 bands @ 5 Hz; 2 s windows z-normalised; query hop 0.4 s vs
 column hop 0.2 s; score r(t) = max corr with any window >= MIN_LAG away.
 """
 import os, sys, subprocess, time, json
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from _paths import *  # noqa
 import numpy as np
 
 SR = 8000
