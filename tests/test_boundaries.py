@@ -300,3 +300,11 @@ def test_final_floor_recheck_restores_or_drops():
     # within 10% of the floor (a snap one pause inward) -> kept as snapped
     assert rp._final_floor_recheck([(3975.6, 4004.1, "cta:x")], [(3964.0, 4004.1, "cta:x")], 8211) == \
         [(3975.6, 4004.1, "cta:x")]
+
+
+def test_final_floor_drops_fragment_of_split_span():
+    # Vergecast Shopify: split 1826-1930 into 1826-1856 + 1915-1930; the
+    # 15s tail must be dropped, not restored over the removed gap.
+    pre = [(1826.0, 1930.0, "brand-orphan:shopify")]
+    blocks = [(1826.0, 1856.0, "brand-orphan:shopify"), (1914.7, 1929.9, "brand-orphan:shopify")]
+    assert rp._final_floor_recheck(blocks, pre, 3600) == [blocks[0]]

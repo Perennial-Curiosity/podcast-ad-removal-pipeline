@@ -86,6 +86,18 @@ MIN_AD_LEN = 45
 # than single-method blocks: dynamic spots run 30-31s (Unsubscribe 286,
 # 2026-10-26). Single-method blocks keep the 45s floor.
 HEATMAP_MIN_AD_LEN = 30
+# Count each DETECTOR once per second in the heat map (Exp 14/15 behaviour).
+# Off = main's per-candidate counting. Off by default: on SponsorBlock-25 the
+# distinct-method count splits one read (brand+cluster then brand-only gap).
+DISTINCT_METHOD_VOTES = os.environ.get("PAD_DISTINCT_VOTES") == "1"
+# Edge ad-like detector (pre/post-roll promos with no sponsor evidence).
+# New in #5; off by default: on SponsorBlock-25 it added ~13 short
+# end-of-episode blocks (show self-promos SB does not label). PAD_EDGE_ADLIKE=1.
+EDGE_ADLIKE_ENABLED = os.environ.get("PAD_EDGE_ADLIKE") == "1"
+# Split one block at a mid-read brand change (glued mid-rolls). New in #5;
+# off by default: on SponsorBlock-25 it was the main fragmenter (SN-1103
+# Bitwarden 5645-5842 -> 52s + 18s pieces). PAD_SPLIT_GLUED=1.
+SPLIT_GLUED_ENABLED = os.environ.get("PAD_SPLIT_GLUED") == "1"
 # Produced edge spots (preroll/postroll) often run 15–30s, shorter
 # than a mid-roll host-read. Used only at episode edges.
 EDGE_MIN_AD_LEN = 15
@@ -2982,6 +2994,16 @@ def _final_floor_recheck(blocks, pre_stage, duration):
         srcs = [(ps, pe, pl) for ps, pe, pl in pre_stage if ps < e and pe > s]
         if len(srcs) == 1 and srcs[0][1] - srcs[0][0] > e - s:
             ps, pe, pl = srcs[0]
+            # A split left several final blocks inside this one pre-stage
+            # span: the short piece is the tail of a deliberate split, not
+            # a refined-away block. Restoring would re-glue the gap the
+            # split removed (Vergecast Shopify read: 1826-1856 + a 59s
+            # restored middle). Drop the fragment instead.
+            if sum(1 for bs, be, _ in blocks
+                   if bs < pe and be > ps and (bs, be) != (s, e)) >= 1:
+                log(f"  final floor '{l}': {s:.1f}s-{e:.1f}s below {floor:.0f}s; "
+                    f"dropped (fragment of a split pre-stage span {ps:.1f}s-{pe:.1f}s)")
+                continue
             # Do not restore over a neighbouring final block.
             lo = max([be for bs, be, _ in blocks if be <= s] + [ps])
             hi = min([bs for bs, be, _ in blocks if bs >= e] + [pe])
@@ -3137,7 +3159,8 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         candidates.extend([(s, e, l, 'reverb') for s, e, l in _method_reverb(words, mp3_path)])
     candidates.extend([(s, e, l, 'history-preroll') for s, e, l in _method_history_preroll(words)])
     candidates.extend([(s, e, l, 'underwrite') for s, e, l in _method_underwrite(words, silences)])
-    candidates.extend([(s, e, l, 'edge') for s, e, l in _method_edge_adlike(words, silences)])
+    if EDGE_ADLIKE_ENABLED:
+        candidates.extend([(s, e, l, 'edge') for s, e, l in _method_edge_adlike(words, silences)])
     if WORDLESS_VOTE:
         candidates.extend([(s, e, l, 'wordless') for s, e, l in _method_wordless_gap(words, silences, mp3_path)])
 
@@ -3284,7 +3307,11 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     voted = [set() for _ in range(duration)]
     for s, e, label, method in candidates:
         for sec in range(max(0, int(s)), min(int(e) + 1, duration)):
-            if method not in voted[sec]:
+            if not DISTINCT_METHOD_VOTES:
+                # main's behaviour: every candidate segment is a vote (a
+                # brand with a bare and a dotted variant votes twice).
+                votes[sec] += 1
+            elif method not in voted[sec]:
                 voted[sec].add(method)
                 votes[sec] += 1
             vote_detail[sec].append((method, label))
@@ -3808,7 +3835,8 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     # with the same truncation-aware snap.
     blocks = _grow_confirmed_fragments(words, nw, silences, sorted(blocks))
     blocks = _merge_lexical_pods(blocks, max_gap=90.0, words=words, nw=nw)
-    blocks = _split_glued_midrolls(words, nw, blocks)
+    if SPLIT_GLUED_ENABLED:
+        blocks = _split_glued_midrolls(words, nw, blocks)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
     # Snap can pull a grown end back to a mid-pod sign-off and leave
     # the next brand in the same read unmerged (synth-015 Base44 +

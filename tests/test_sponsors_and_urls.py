@@ -589,8 +589,9 @@ def test_underwrite_method_finds_preroll_message_comes_from():
     assert e <= host[2][0] + 0.5, (s, e, host[0][0])
 
 
-def test_edge_url_postroll_is_promoted():
+def test_edge_url_postroll_is_promoted(monkeypatch):
     """A single url vote in the last 90s with commercial language is marked."""
+    monkeypatch.setattr(rp, "EDGE_ADLIKE_ENABLED", True)  # flag-off by default
     pre = _unique(40, 0, "show")
     # jump to near the end of a ~3 minute episode
     ad = _mk(
@@ -732,8 +733,9 @@ def test_underwrite_growth_walks_chained_messages():
     assert grown[0][1] >= ad[-3][1] - 1.0, grown
 
 
-def test_edge_postroll_now_at_brand_without_url():
+def test_edge_postroll_now_at_brand_without_url(monkeypatch):
     """URL-less produced post-roll ('now at McDonald's') must be marked."""
+    monkeypatch.setattr(rp, "EDGE_ADLIKE_ENABLED", True)  # flag-off by default
     body = _unique(500, 0.0, "show")
     # Force a long episode so the edge prior is armed.
     last = body[-1][1]
@@ -1135,9 +1137,30 @@ def test_whisper_threads_never_oversubscribe():
     assert 1 <= rp.WHISPER_THREADS <= 4 or os.environ.get("PAD_WHISPER_THREADS")
 
 
-def test_mkl_amx_guard_is_set_by_default():
+def test_mkl_amx_guard_only_on_amx_cpus(tmp_path, monkeypatch):
+    """The guard is conditional (Muse review): it must be set on an AMX
+    CPU and must NOT be set by the module on a non-AMX CPU. Hermetic:
+    /proc/cpuinfo is simulated, so the result does not depend on the
+    host running the tests."""
+    import builtins, io
+    real_open = builtins.open
+
+    def fake(flags):
+        def _open(path, *a, **k):
+            if path == "/proc/cpuinfo":
+                return io.StringIO(f"processor : 0\nflags : {flags}\n")
+            return real_open(path, *a, **k)
+        return _open
+
+    monkeypatch.setattr(builtins, "open", fake("fpu avx512f amx_tile amx_int8"))
+    assert rp._cpu_has_amx_int8() is True
+    monkeypatch.setattr(builtins, "open", fake("fpu avx2 sse4_2"))
+    assert rp._cpu_has_amx_int8() is False
+    monkeypatch.undo()
+    # module-level effect: set iff the host really has AMX and the opt-out is unset
     import os
-    assert os.environ.get("MKL_ENABLE_INSTRUCTIONS")
+    if os.environ.get("PAD_MKL_GUARD", "1") != "0" and rp._cpu_has_amx_int8():
+        assert os.environ.get("MKL_ENABLE_INSTRUCTIONS")
 
 
 def test_gap_fill_off_by_default():
