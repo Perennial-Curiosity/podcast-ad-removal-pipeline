@@ -98,6 +98,9 @@ EDGE_ADLIKE_ENABLED = os.environ.get("PAD_EDGE_ADLIKE") == "1"
 # off by default: on SponsorBlock-25 it was the main fragmenter (SN-1103
 # Bitwarden 5645-5842 -> 52s + 18s pieces). PAD_SPLIT_GLUED=1.
 SPLIT_GLUED_ENABLED = os.environ.get("PAD_SPLIT_GLUED") == "1"
+# Post-grow end refine on every block (old #5 behaviour) instead of only
+# blocks whose end growth moved. PAD_POST_GROW_REFINE_ALL=1.
+POST_GROW_REFINE_ALL = os.environ.get("PAD_POST_GROW_REFINE_ALL") == "1"
 # Produced edge spots (preroll/postroll) often run 15–30s, shorter
 # than a mid-roll host-read. Used only at episode edges.
 EDGE_MIN_AD_LEN = 15
@@ -3833,6 +3836,7 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     # text is still ad-like), then split a block that glued two
     # mid-rolls across a return to the show. Re-snap the new edges
     # with the same truncation-aware snap.
+    _pre_grow_ends = [e for _, e, _ in blocks]
     blocks = _grow_confirmed_fragments(words, nw, silences, sorted(blocks))
     blocks = _merge_lexical_pods(blocks, max_gap=90.0, words=words, nw=nw)
     if SPLIT_GLUED_ENABLED:
@@ -3846,9 +3850,22 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     # Growth can walk past a sign-off after the earlier end-refine has
     # already run (granola +39s / +99s on spliced). Trim show-talk tails
     # now, then re-snap so the new end still sits on a sentence/pause.
-    blocks = _inward_refine_ends(
-        sorted(blocks), words, nw, edge_cands, listed_sponsors, sponsors,
-        tag="post-grow refine end")
+    # Only blocks whose end the growth/pod stages actually moved out are
+    # re-trimmed. An end no stage grew was already refined above, where a
+    # trim that left the block below its floor was reverted on purpose
+    # (Lex Fridman SB: 2715-2750 'below floor; keeping original edges');
+    # re-trimming it here undid that and moved ~5s ends inward.
+    if POST_GROW_REFINE_ALL:
+        blocks = _inward_refine_ends(
+            sorted(blocks), words, nw, edge_cands, listed_sponsors, sponsors,
+            tag="post-grow refine end")
+    else:
+        _grown = [b for b in blocks
+                  if not any(abs(b[1] - pe) <= 1.0 for pe in _pre_grow_ends)]
+        _kept = [b for b in blocks if b not in _grown]
+        blocks = _kept + _inward_refine_ends(
+            sorted(_grown), words, nw, edge_cands, listed_sponsors, sponsors,
+            tag="post-grow refine end")
     blocks = _extend_edge_through_leading_gap(sorted(blocks), words, nw)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
     # Final floor re-check (C2 for the stages above; Muse review of
