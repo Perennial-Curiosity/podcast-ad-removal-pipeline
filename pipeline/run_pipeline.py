@@ -101,6 +101,9 @@ SPLIT_GLUED_ENABLED = os.environ.get("PAD_SPLIT_GLUED") == "1"
 # Post-grow end refine on every block (old #5 behaviour) instead of only
 # blocks whose end growth moved. PAD_POST_GROW_REFINE_ALL=1.
 POST_GROW_REFINE_ALL = os.environ.get("PAD_POST_GROW_REFINE_ALL") == "1"
+# End snap may not move an end inward unless a spoken sign-off justifies it.
+# PAD_SNAP_END_NO_INWARD=1.
+SNAP_END_NO_INWARD = os.environ.get("PAD_SNAP_END_NO_INWARD") == "1"
 # Produced edge spots (preroll/postroll) often run 15–30s, shorter
 # than a mid-roll host-read. Used only at episode edges.
 EDGE_MIN_AD_LEN = 15
@@ -4529,6 +4532,11 @@ def _snap_block_edges(words, nw, silences, blocks, sponsors):
             ne = min(ne, ceil)
         if last_m is not None and ne < last_m:
             ne = max(e, last_m)
+        if SNAP_END_NO_INWARD and not found_signoff and ne < e:
+            # SB-25: a sentence/pause snap that pulls an end INWARD without
+            # a spoken sign-off lands a few seconds before the labelled end
+            # (Lex Fridman 2750 -> 2746). Keep the detector's end.
+            ne = e
         ne = _avoid_mid_word(words, ne, "end", allow_outward=True)
         # Don't collapse a block to a stub, but don't undo a cue /
         # sign-off / truncation snap just because the remaining read

@@ -1738,3 +1738,30 @@ marks on host reads (Lex 2751 -> 2746) while helping elsewhere (removing it is w
 19.7%). **r9 does not pass the rule on SB-25**; it passes on owner 286/287. Best
 trade-off, not a KEEP. Next: make the snap edge-specific (keep the start snap, test an
 end snap that does not cross the last mention + sign-off) and re-run.
+
+### Experiment 15d — end-snap restriction (`PAD_SNAP_END_NO_INWARD=1`, default off) (2026-12-03)
+Hypothesis: the end snap pulling an end inward without a spoken sign-off (Lex 2750 -> 2746)
+causes the SB-25 ≤1 s loss. Variant r10 = head r9 + "an end may not move inward unless a
+sign-off justifies it" (the snap already never crossed the last sponsor mention).
+
+| config | set | matched | FP | median | ≤1s | ≤2s | p90 |
+|---|---|---|---|---|---|---|---|
+| main | ALL (102) | 66 | 37 | 7.4 | 25.0% | 37.9% | 44.1 |
+| r9 (head) | ALL | 72 | 30 | 6.8 | 21.5% | 31.9% | 44.2 |
+| r10 | ALL | 72 | 30 | 6.8 | 22.9% | 34.0% | 47.9 |
+| main | STABLE (23) | 17 | 8 | 6.2 | 17.6% | 35.3% | 26.3 |
+| r9 | STABLE | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| r10 | STABLE | 17 | 6 | 5.2 | 17.6% | 29.4% | 32.6 |
+| main / r10 | 61 shared labels | | | 7.4 / 5.75 | 25.4% / 26.2% | 37.7% / 37.7% | |
+
+Owner 286/287 (17 ads): main 15/17 FP4 med 5.35 ≤1s 20.0% ≤2s 30.0%; r9 15/17 FP5 4.07 26.7% 40.0%;
+r10 15/17 FP5 4.92 23.3% 36.7% p90 20.7.
+
+Per-edge: r10 has the same absolute count of ≤1 s edges as main (33); the ALL percentage falls only
+because 6 more labels are matched, none with a ≤1 s edge (clock-shifted). Remaining individual
+losses are not snap: SN-1096 17-141 end 140->135 (end refine), Huberman how-to-accelerate start
++41 s and Huberman art-of-happiness end +23 s (growth / pod merge).
+**Decision: not a KEEP.** ALL ≤1 s 22.9% < 25.0% (fails the rule as written), p90 worse (47.9 vs 44.1),
+and owner 286/287 gets worse than r9 (median 4.07 -> 4.92). The flag is committed default-off for
+reproducibility; the head's behaviour is unchanged. Gates were not re-run for r10 (flag off = r9 gates).
+Stopped here per the agreed plan.
