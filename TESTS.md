@@ -4710,6 +4710,72 @@ as-is): isolating the snap/grow stages from the split stage and the
 edge floor, since snap/grow alone shows large genuine edge fixes on
 some labels.
 
+## 62. Grok PR #5 new head (a512d583) re-evaluated on repo data — DO NOT KEEP 2026-12-03
+
+PR #5 branch head `a512d583` (run_pipeline.py md5 `8a35e67b`, 9,626
+lines) re-evaluated at the owner's direction, after the 2026-11-29
+re-review upgraded the verdict to MERGE WITH CONDITIONS on the
+author's numbers. The first attempt halted before any branch code ran
+(executing cloned branch code needs the owner's explicit go-ahead);
+the owner gave it 2026-12-03 01:10 CST and the evaluation restarted.
+Same method as entry 61: default flags (gap-fill and word-less vote
+off, `EDGE_MIN_AD_LEN=15`); the baseline was reproduced exactly first
+in a fresh dir (all four paths identical to the frozen record; live
+md5 `4231b091` asserted in the driver). Record:
+`sb_eval/ab/pr5_reeval_2026-12-03/` (NOTE.md, drivers, `results/`).
+
+SponsorBlock set, 25 episodes / 107 labels (detector path; the same
+failure on all four paths — detect-only 0.682/FP 67, slot-flow
+0.664/FP 69, full 0.673/FP 75):
+
+- Baseline: recall 0.757 (81/107), FP 37, median 4.8s, mean 13.2s,
+  within-1s 26.5%, within-2s 38.3%, max 79.3s.
+- PR head: recall 0.692 (74/107), FP 73, median 5.5s, mean 13.9s,
+  within-1s 25.7%, within-2s 37.2%, max 143.8s.
+
+Decision rule: median worse (4.8→5.5s), within-1s down
+(26.5→25.7%), recall down 0.065 (allowance 0.02), FP up 97%
+(allowance ~10%). Fails on every condition. Versus the old head
+(entry 61): recall 0.654→0.692, FP 77→73, sub-30s false blocks
+16→9 — the floor re-check and xpromo removal helped modestly, but
+median and within-1s got worse. Delta: 11 labels lost / 4 gained;
+fragmentation unchanged (SN 1099 Bitwarden still splits into 3
+pieces; SN 1103 Bitwarden 3 pieces; Lex Fridman Upwork/Shopify 3
+blocks); negative-start block persists (unsub-287 Progressive
+−0.4–53.3s); common-set edges 57 better / 48 worse / 35 same.
+xpromo: 0 candidates on the whole set, as claimed.
+
+286/287 local truth — a wash, identical to the old-head numbers:
+baseline (live, today) 8/9, 601.8/673s, over-mark 41s, FP 0 / 6/8,
+464.0/531s, over-mark 147s, FP 2; PR head 7/9, 600.8/673s,
+over-mark 51s, FP 0 / 7/8, 476.4/531s, over-mark 158s, FP 2. Net
+14/17 caught on both sides; coverage +11.4s for the PR; over-mark
++21s; FP flat. The author's owner-truth claim (PR 16/17, median
+3.59s) is NOT reproduced on local truth. The live 286/287 baseline
+has drifted from the frozen record (see entry 61 caveat) — the SB
+comparison is airtight; the 286/287 comparison is a fair
+same-conditions delta.
+
+Test suite: 89/90 effective (pytest is not installed on this host; a
+plain runner called every test function — 88 pass outright, the
+wordless-gap test needs pytest's `monkeypatch` fixture and passes
+with a stub; the only genuine failure is the stale MKL test, host
+has no amx_int8). Same 89/90 as entry 61. Condition (1) still unmet.
+
+FP 4→5 check — NOT confirmed: the PR head's own 287 blocks on the
+local download number 9, the last ending at 4984.5s; no block
+anywhere near the claimed 8148–8210. The claimed times fall past
+the end of the local episode (8180.64s; last word 8146.18s), so the
+DAI-slot explanation remains author-only, on a different
+clock/download. Condition (3) still unmet. Condition (4) also unmet
+— the PR body gate table still shows the old head 7a0a682 numbers.
+
+Verdict: DO NOT KEEP as a whole. Condition (2) is now met as a
+procedural step — the SB 25-episode set was run on the new head on
+this host — but its result fails the decision rule on every
+condition, so the MERGE WITH CONDITIONS verdict does not hold.
+Follow-up comment posted to PR #5 2026-12-03 (comment 7371842452).
+
 ## Earlier rejected ideas — one-line index
 
 These predate the test log and are covered in the README sections
