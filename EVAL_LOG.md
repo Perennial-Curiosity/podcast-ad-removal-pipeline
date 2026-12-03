@@ -1673,3 +1673,68 @@ xpromo removal; V4V 1.71% / 1.11 per h; snap 5.44 / 8.78 / 4.86.
 - Security Now 1101 owner marks (only detector-regression intervals).
 - MKL guard confirmation on the live host (`grep -o amx_int8 /proc/cpuinfo`).
 - Owner decision on DAI-inserted cross-promos (xpromo stays removed).
+
+## Experiment 15c — SponsorBlock-25 fragmentation: root causes and rework of PR #5 (2026-12-03)
+
+Muse's re-review (PR #5, 2026-12-03) measured #5 on SponsorBlock-25: 74/107 found, 73 FP
+vs main 81/107, 37 FP, with single reads split into pieces (SN-1103 Bitwarden -> 3).
+
+**Setup.** Muse's harness (`ab_detect.py` / `ab_score.py`, Drive `muse/`) mirrored locally
+(`run_sb.py`, `sb_score.py`: label-level recall at >=50% coverage, FP = block overlapping no
+label, signed per-edge error, median, within 1 s / 2 s, p90). 24 of 25 episodes re-downloaded
+from their feeds (unsubscribe-287's SB audio not obtainable -> 102 labels) and transcribed with
+the pipeline's own Whisper (2 threads, MKL guard). Today's downloads carry rotated dynamic
+ads, so labels are scored unshifted on all 24 ("ALL", clock noise included) and separately on
+the 5 episodes whose length matches Muse's RSS metadata within 1.5 s ("STABLE").
+Baseline reproduction: main FP **37 = Muse's 37** exactly; matched 66/102 (Muse 81/107 —
+the gap is the 287 labels plus clock-shifted labels on today's audio); #5 head FP 67 (Muse 73).
+
+**Root causes (bisected by flag/ablation on top of main):**
+1. Heat-map vote counting. #5 counted each *method* once per second; main counts each
+   candidate (a brand emitting `bitwarden` and `bitwarden.com` votes twice). In SN-1103 the
+   22 s brand-only stretch 5748-5770 fell to 1 vote, so one 203 s heat-map block became two.
+   -> main's counting restored; old behaviour `PAD_DISTINCT_VOTES=1`.
+2. `_split_glued_midrolls` (new in #5) cut those blocks again (Bitwarden 5645-5842 -> 52 s + 18 s;
+   SN-1097 OutSystems, SN-1099 ThreatLocker, Huberman Function, Unsubscribe STOPBOX,
+   Vergecast Shopify). -> off by default, `PAD_SPLIT_GLUED=1`.
+3. `_final_floor_recheck` restored a split's short tail to the pre-stage span, re-gluing the
+   gap the split removed (Vergecast Shopify 1826-1856 + restored 1856-1930). -> a short
+   piece that shares its pre-stage span with another final block is dropped, not restored.
+4. `_method_edge_adlike` (new in #5) added ~13 short end-of-episode blocks (show self-promos,
+   protocolsbook, edge-ad) that SB does not label. -> off by default, `PAD_EDGE_ADLIKE=1`.
+5. Post-grow end refine re-trimmed ends that the first refine had reverted as below floor
+   (Lex 2715-2750 -> 2744). -> only ends that growth/pod merge moved are re-trimmed;
+   `PAD_POST_GROW_REFINE_ALL=1` restores the old pass.
+
+**SponsorBlock-25** (102 labels ALL / 23 STABLE):
+
+| config | set | matched | FP | median | ≤1s | ≤2s | p90 | signed start / end |
+|---|---|---|---|---|---|---|---|---|
+| main | ALL | 66 | 37 | 7.4 | 25.0% | 37.9% | 44.1 | +1.5 / -1.9 |
+| #5 old head a512d58 | ALL | 67 | 67 | 6.5 | 23.9% | 34.3% | 43.7 | +3.0 / +0.8 |
+| r8 (causes 1-4 fixed) | ALL | 72 | 30 | 6.7 | 22.2% | 32.6% | 44.2 | +2.5 / +2.7 |
+| r8 + no snap | ALL | 71 | 31 | 6.9 | 19.7% | 31.7% | 49.1 | +2.0 / +2.3 |
+| **r9 = new head** | ALL | **72** | **30** | **6.8** | 21.5% | 31.9% | 44.2 | +2.5 / +3.2 |
+| main | STABLE | 17 | 8 | 6.2 | 17.6% | 35.3% | 26.3 | -7.8 / +1.1 |
+| #5 old head | STABLE | 16 | 13 | 5.2 | 12.5% | 25.0% | 20.3 | +5.7 / -6.8 |
+| **r9** | STABLE | 17 | 6 | **5.2** | 11.8% | 20.6% | 32.6 | +0.2 / -5.6 |
+
+On the 61 labels both main and r9 match (ALL): median 7.4 -> 5.75 s, ≤1 s 25.4% -> 24.6%,
+≤2 s 37.7% -> 35.2%. STABLE shared (16): 6.25 -> 5.2 s, ≤1 s 21.9% -> 18.8% (one edge).
+Ablations on the old head: no split FP 67->59; no grow 67->63; no pod-merge 67->71 (pod merge helps).
+
+**Unsubscribe 286/287 owner truth (17 ads, mapped to today's clock):** main 15/17 FP 4
+median 5.35 ≤1s 20.0% ≤2s 30.0% p90 18.7; r9 15/17 FP 5 median 4.07 ≤1s 26.7% ≤2s 40.0% p90 20.7.
+(The extra FP is the 287 post-roll 8148-8210, a real DAI slot on today's copy.)
+
+**Gates (r8; r9 differs only in the post-grow refine):** batch1 notes F1 45.4% (main-shim 25.4%,
+old head 44.6%), batch2 notes 44.2% (32.7 / 42.4), batch2 brands 50.8% (45.0 / 51.2), BLAB48
+36.5% TP33/FP13 (8.2% / 39.2% TP39/FP25), V4V clean FP 1.71% 1.11/h (1.69% / 1.71%), snap unchanged.
+
+**Decision under the repo A/B rule:** recall +0.059 (ALL), FP -19%, median improves (ALL and
+STABLE, owner) — but **≤1 s does not hold on SponsorBlock** (25.0 -> 21.5 ALL, 17.6 -> 11.8
+STABLE), mainly because the speech/sentence snap moves edges a few seconds off SB's
+marks on host reads (Lex 2751 -> 2746) while helping elsewhere (removing it is worse:
+19.7%). **r9 does not pass the rule on SB-25**; it passes on owner 286/287. Best
+trade-off, not a KEEP. Next: make the snap edge-specific (keep the start snap, test an
+end snap that does not cross the last mention + sign-off) and re-run.
