@@ -42,6 +42,34 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+
+# Experiment 14: on Intel CPUs with AMX (Sapphire Rapids and newer),
+# MKL's int8 GEMM uses AMX tiles. On hosts whose kernel/hypervisor does
+# not preserve AMX tile state across context switches, CTranslate2 int8
+# output is silently corrupted whenever the CPU is busy: Whisper drops
+# whole 30s windows (ads and show talk alike) and runs are not
+# repeatable. Capping MKL at AVX-512 VNNI fixes it at no measurable cost
+# and is a no-op on CPUs without AMX. Must be set before ctranslate2
+# loads MKL; an explicit user setting wins.
+# Muse review of PR #5: only touch MKL on CPUs that actually expose
+# AMX int8 (Linux /proc/cpuinfo flag), so the process-wide setting is
+# a guaranteed no-op elsewhere; PAD_MKL_GUARD=0 disables it outright.
+
+
+def _cpu_has_amx_int8():
+    try:
+        with open("/proc/cpuinfo") as _f:
+            for _line in _f:
+                if _line.startswith("flags"):
+                    return " amx_int8" in _line
+    except OSError:
+        pass
+    return False
+
+
+if os.environ.get("PAD_MKL_GUARD", "1") != "0" and _cpu_has_amx_int8():
+    os.environ.setdefault("MKL_ENABLE_INSTRUCTIONS", "AVX512_E1")
 import urllib.request
 from html import unescape
 
@@ -49,7 +77,7 @@ from html import unescape
 # (broken-proxy) network is never touched.
 os.environ["HF_HUB_OFFLINE"] = "1"
 
-BASE_DIR = os.path.expanduser("~/workspace/podcast-ads")
+BASE_DIR = os.path.expanduser(os.environ.get("PODCAST_ADS_DIR", "~/workspace/podcast-ads"))
 CONFIG_PATH = os.path.join(BASE_DIR, "podcasts.yaml")
 
 # Ad-block bounds (seconds)
@@ -58,6 +86,30 @@ MIN_AD_LEN = 45
 # than single-method blocks: dynamic spots run 30-31s (Unsubscribe 286,
 # 2026-10-26). Single-method blocks keep the 45s floor.
 HEATMAP_MIN_AD_LEN = 30
+# Count each DETECTOR once per second in the heat map (Exp 14/15 behaviour).
+# Off = main's per-candidate counting. Off by default: on SponsorBlock-25 the
+# distinct-method count splits one read (brand+cluster then brand-only gap).
+DISTINCT_METHOD_VOTES = os.environ.get("PAD_DISTINCT_VOTES") == "1"
+# Edge ad-like detector (pre/post-roll promos with no sponsor evidence).
+# New in #5; off by default: on SponsorBlock-25 it added ~13 short
+# end-of-episode blocks (show self-promos SB does not label). PAD_EDGE_ADLIKE=1.
+EDGE_ADLIKE_ENABLED = os.environ.get("PAD_EDGE_ADLIKE") == "1"
+# Split one block at a mid-read brand change (glued mid-rolls). New in #5;
+# off by default: on SponsorBlock-25 it was the main fragmenter (SN-1103
+# Bitwarden 5645-5842 -> 52s + 18s pieces). PAD_SPLIT_GLUED=1.
+SPLIT_GLUED_ENABLED = os.environ.get("PAD_SPLIT_GLUED") == "1"
+# Post-grow end refine on every block (old #5 behaviour) instead of only
+# blocks whose end growth moved. PAD_POST_GROW_REFINE_ALL=1.
+POST_GROW_REFINE_ALL = os.environ.get("PAD_POST_GROW_REFINE_ALL") == "1"
+# End snap may not move an end inward unless a spoken sign-off justifies it.
+# PAD_SNAP_END_NO_INWARD=1.
+SNAP_END_NO_INWARD = os.environ.get("PAD_SNAP_END_NO_INWARD") == "1"
+# Produced edge spots (preroll/postroll) often run 15–30s, shorter
+# than a mid-roll host-read. Used only at episode edges.
+EDGE_MIN_AD_LEN = 15
+EDGE_MARGIN = 90.0
+# Final floor re-check tolerance (fraction of the block's floor).
+FINAL_FLOOR_TOLERANCE = 0.10
 MAX_AD_LEN = 12 * 60
 # T2-N7 guard: methods that reflect spoken ad content. A heat-map block
 # that only reaches the floor because of votes past the last transcribed
@@ -73,6 +125,15 @@ _CONTENT_METHODS = frozenset({'cta', 'brand', 'cluster', 'cluster-popular',
 # mentions, not to one window. 180s is the segment span cap the URL
 # grouping already uses.
 ORPHAN_GAP_MAX = 180.0
+# T2-N1 inside-silence snap, bounded (Grok, rebase 2026-11-29): a
+# "pause" from get_pauses can be a long wordless transcript gap (a
+# music-bed ad Whisper left dark, Experiment 14), not a silence.
+# Snapping a raw URL / orphan edge to the far side of such a gap
+# threw the evidence out of its own window (batch2 synth-017
+# BambooHR: 615.6s inside a 537-659s gap -> start 658.6s, segment
+# dropped). Only pauses up to this long count as a silence to snap
+# across; the adjacent-pause rule still applies to longer ones.
+SNAP_INSIDE_MAX_PAUSE = 10.0
 
 # Shared spoken-URL TLD set (M15): the single canonical list.
 # find_url_positions, extract_sponsors, the single-cluster anchor check,
@@ -119,6 +180,48 @@ SLOT_PINNED_B_KEEP_SIBLINGS = 4  # pinned B mp3s kept per podcast
 # from the current one invalidates a cached chunk transcript. Missing
 # config = legacy cache (all pre-2026-11-11 caches are base/en/beam5).
 TRANSCRIBE_CONFIG = {"model": "base", "language": "en", "beam_size": 5}
+# Safety net: re-transcribe wordless non-silent gaps (>= 6s) in
+# isolation and merge the words. Whisper sometimes returns nothing for
+# a whole 30s window mid-chunk (on this eval box mostly the AMX int8
+# corruption above; on a clean run ~4% of ad and non-ad time is still
+# dark). The same audio transcribes fine on its own. vad_filter is
+# already False. Not part of TRANSCRIBE_CONFIG, so cached chunks stay
+# valid; the fill result is cached in transcript.json (gap_fill.version).
+GAP_FILL_VERSION = 3
+# Off by default (Experiment 14): on the cached eval transcripts it
+# lifts spliced F1 by ~20pp but fails the DAI and V4V gates, partly
+# because those ground truths were built from the same broken
+# transcripts. PAD_GAP_FILL=1 turns it on.
+GAP_FILL_ENABLED = os.environ.get("PAD_GAP_FILL") == "1"
+# v3: drop fill slices that look like Whisper's music/applause
+# hallucinations ("I'll see you in the next video", "Thank you very
+# much.", "Music", a sentence looped 4x). On clean DAI transcripts ~20
+# of 27 filled gaps were such junk; the real recoveries (a PayPal read,
+# a Coca-Cola spot) are dense speech.
+GAP_FILL_MIN_WORDS = 4
+GAP_FILL_MIN_WPS = 0.5
+GAP_FILL_DENSE_WPS = 1.5
+GAP_FILL_DENSE_WORDS = 20
+_FILL_HALLUCINATION_RE = re.compile(
+    r"see you (?:guys )?(?:in|on) the next (?:video|one|episode)|"
+    r"thanks? (?:you )?(?:so much )?for watching|subscribe|"
+    r"[\[\]♪]|\bmusic\b|\bapplause\b|\bcheering\b|\blaughter\b",
+    re.I)
+GAP_FILL_MIN_S = 6.0
+GAP_FILL_MAX_DIRECT_S = 75.0
+GAP_FILL_MAX_SLICE_S = 75.0
+GAP_FILL_MIN_NONSILENT_S = 4.0
+GAP_FILL_SILENCE_DB = -35.0
+WORDLESS_VOTE_MIN_S = 8.0
+WORDLESS_VOTE_MAX_S = 60.0
+# Experiment 14: the wordless-gap vote added V4V clean FPs (music beds
+# pair with reverb dry-islands) and pulled DAI starts early. Off by
+# default; PAD_WORDLESS_VOTE=1 re-enables it for ablations only.
+WORDLESS_VOTE = os.environ.get("PAD_WORDLESS_VOTE") == "1"
+# Whisper threads: faster-whisper's own default is 4; never use every
+# core (8 threads on 8 vCPUs was slower and, with AMX on, corrupted).
+WHISPER_THREADS = int(os.environ.get("PAD_WHISPER_THREADS") or
+                      max(1, min(4, (os.cpu_count() or 4) // 2)))
 
 _MODEL_REVISION = None
 
@@ -269,6 +372,25 @@ def init_podcast(podcast_id):
         os.makedirs(d, exist_ok=True)
     return cfg, pcfg
 
+# NPR / public-radio underwriting and produced-spot openings.
+# Kept as a distinct list so the underwrite voter can use them
+# without relying on the substring "sponsor" already in OPEN_CUES.
+UNDERWRITE_CUES = [
+    "this message comes from",
+    "the following message comes from",
+    "the following message come from",
+    "support for this podcast comes from",
+    "support for this program comes from",
+    "support for this show comes from",
+    "support for npr",
+    "supporters include",
+    "messages from our sponsors",
+    "announcements and messages from our sponsors",
+    "stay tuned for the following announcements",
+    "this episode sponsor is",
+    "this episode's sponsor",
+]
+
 OPEN_CUES = [
     "brought to you by",
     "brought to you",
@@ -276,8 +398,39 @@ OPEN_CUES = [
     "advertiser",
     "a word from",
     "this episode is brought",
+    "this episode is sponsored",
     "this portion of",
     "today's sponsor",
+    "our good friends at",
+    "good friends at",
+    "our friends at",
+] + UNDERWRITE_CUES
+
+# Host intro/outro phrasing: a boundary, not an ad opening.
+# Deliberately omits bare "welcome to" (ads say "welcome to [brand]").
+HOST_BOUNDARY_PHRASES = [
+    "you're listening to",
+    "you are listening to",
+    "thanks for listening",
+    "thank you for listening",
+    "thanks for joining",
+    "thank you for joining",
+    "see you next time",
+    "until next time",
+    "that's our show",
+    "that does it for",
+    "from npr news",
+    "join us again",
+    "we hope you'll join",
+    "we hope you will join",
+    "back to you next time",
+    "back to you next",
+    "tune in next",
+    "tune in next time",
+    "tune in next week",
+    "please tune in",
+    "end of show",
+    "the best podcast in the universe",
 ]
 RETURN_CUES = [
     "welcome back",
@@ -460,11 +613,14 @@ def extract_sponsors(description_html):
             if root.startswith(prefix) and len(root) - len(prefix) >= 4:
                 variants.add(root[len(prefix):])
         # drop bare single common words that would false-positive
-        variants = {v for v in variants if not (len(v.split()) == 1 and v in
-                    {"material", "security", "one", "shield", "guard"})}
+        variants = _usable_variants(variants, text)
         if not variants:
-            variants = {root.replace(".", " ")}
-        brands.append({"label": text, "variants": {v for v in variants if v}})
+            # Keep a distinctive multi-char root; never fall back to a
+            # generic stem like "made" or "john".
+            fallback = root.replace(".", " ")
+            variants = _usable_variants({fallback}, text)
+        if variants:
+            brands.append({"label": text, "variants": variants})
     # Plain-text sponsor lists: "THANK YOU TO OUR SPONSORS! AG1 ... SHOPIFY ..."
     # Brand names come from the linked domains (ground truth); ALL-CAPS
     # names in the text supply extra match variants.
@@ -542,17 +698,255 @@ def extract_sponsors(description_html):
                     variants.add(dl)
                     # also add individual words from display name
                     for w in d.lower().split():
-                        if len(w) >= 4:
+                        if len(w) >= 4 and w not in {
+                                "plan", "eats", "news", "notes", "media",
+                                "show", "today", "sports", "shop", "free",
+                                "official", "site", "this", "episode", "our",
+                                "with"}:
                             variants.add(w)
                     break
-            brands.append({"label": label, "variants": variants})
-    # de-dupe preserving order
+            variants = _usable_variants(variants, label)
+            if variants:
+                brands.append({"label": label, "variants": variants})
+    # YouTube / show-notes blurbs often have no "our sponsors" header:
+    # a URL sitting next to a promo code or "visit / check out", or a
+    # "this episode is brought to you by" line. Ported from the PR #1
+    # eval supplement so production and eval share one parser.
+    text_all = re.sub(r"<[^>]+>", " ", description_html or "")
+    text_all = unescape(text_all)
+    brands = _sponsors_from_ad_context_urls(text_all, brands)
+    brands = _sponsors_from_brought_to_you(text_all, brands)
+    # de-dupe preserving order, and drop generic single-token stems
     seen, out = set(), []
     for b in brands:
-        if b["label"] not in seen:
-            seen.add(b["label"])
-            out.append(b)
+        variants = _usable_variants(b.get("variants") or set(), b.get("label") or "")
+        if not variants or b["label"] in seen:
+            continue
+        seen.add(b["label"])
+        out.append({**b, "variants": variants})
     return out
+
+
+# Keep in sync with find_url_positions / the sponsored-link TLD list.
+_SPONSOR_TLD_RE = (
+    r"\.(com|net|org|io|ai|tv|co|us|tools|app|dev|xyz|online|store|tech|"
+    r"site|cloud|me|cc|gg|life|world|news|media|agency|digital|solutions|"
+    r"systems|network|security|swiss|link|shop|fm|info|ca|uk|de|au)$"
+)
+_SPONSOR_URL_SKIP = (
+    "instagram", "tiktok", "twitter", "x.com", "facebook", "youtube",
+    "youtu.be", "patreon", "spotify", "apple.co", "apple.com", "twitch",
+    "discord", "reddit", "wikipedia", "amzn", "amazon", "linktr.ee",
+    "bit.ly", "tinyurl", "goo.gl", "t.co", "linkedin", "pepperbox",
+)
+# Strong promo language. 'visit' / 'check out' are also here, but
+# _sponsors_from_ad_context_urls only keeps a URL if it is the nearest
+# URL to the match, so "use code X at a.com. Also visit b.com for the
+# story" does not attach the code to b.com. '#ad' is a common YT tag.
+_AD_BLURB_CONTEXT = re.compile(
+    r"(#ad\b|\b(?:code|coupon|discount|promo(tion)?al?|deal|offer|"
+    r"sponsor|partner|brought to you|presented by|use code|promo code|"
+    r"sign up|get started|visit|my link|check out|try it|free)\b)",
+    re.I,
+)
+
+
+def _sponsor_variants_for_host(host):
+    """Brand variants from a domain host, same rules as rel=sponsored."""
+    host = host.lower().split("/")[0]
+    root = re.sub(_SPONSOR_TLD_RE, "", host)
+    variants = {root, root.replace(".", " "), root.replace("-", " ")}
+    stem = root.split(".")[0] if "." in root else root
+    if len(stem) >= 4:
+        variants.add(stem)
+    for prefix in ("drink", "get", "try", "take", "shop", "join"):
+        if root.startswith(prefix) and len(root) - len(prefix) >= 4:
+            variants.add(root[len(prefix):])
+    variants = {v for v in variants if v and not (
+        len(v.split()) == 1 and v in
+        {"material", "security", "one", "shield", "guard"})}
+    return root, variants
+
+
+def _sentence_around(text, start, end):
+    """The sentence in `text` that contains the [start, end) span.
+
+    Newlines do not end a sentence: YouTube blurbs put a CTA on one
+    line and the URL on the next. A 3-line cap keeps a period-free
+    bullet list from swallowing the rest of the description.
+    """
+    text = text or ""
+    lo = 0
+    for i in range(start - 1, -1, -1):
+        if text[i] in ".!?":
+            lo = i + 1
+            break
+    hi = len(text)
+    for i in range(end, len(text)):
+        if text[i] in ".!?":
+            hi = i + 1
+            break
+    # Clamp to previous / current / next line.
+    line_start = text.rfind("\n", 0, start)
+    prev_start = text.rfind("\n", 0, line_start) if line_start != -1 else -1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    next_end = text.find("\n", line_end + 1)
+    if next_end == -1:
+        next_end = len(text)
+    lo = max(lo, prev_start + 1)
+    hi = min(hi, next_end)
+    return text[lo:hi]
+
+
+def _url_spans(text):
+    """Start/end of every URL-like token in `text`."""
+    pat = re.compile(
+        r"(?<![\w:/.-])(?:https?://)?(?:www\.)?"
+        r"([a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?:/[^\s\"']*)?)",
+        re.I)
+    return [(m.start(), m.end()) for m in pat.finditer(text or "")]
+
+
+def _paragraph_bounds(text, pos):
+    """Blank-line-delimited block containing `pos`."""
+    text = text or ""
+    lo, hi = 0, len(text)
+    for m in re.finditer(r"(?:\r?\n[ \t]*){2,}", text):
+        if m.end() <= pos:
+            lo = m.end()
+        elif m.start() >= pos:
+            hi = m.start()
+            break
+        else:
+            hi = m.start()
+            break
+    return lo, hi
+
+
+def _url_owned_by_context(text, mid, url_spans, para_lo, para_hi):
+    """Which URL in this paragraph a CTA/promo at `mid` refers to.
+
+    Prefer the first URL after the CTA (YouTube 'Visit Brand...\nURL').
+    If a same-line sentence end sits between the CTA and the next URL
+    ('for a discount. Also see news.org'), use the previous URL instead.
+    Trailing markers like '#ad' fall through to the previous URL.
+    """
+    cands = [s for s in url_spans if para_lo <= s[0] < para_hi]
+    if not cands:
+        return None
+    after = [s for s in cands if s[0] >= mid]
+    before = [s for s in cands if s[1] <= mid]
+    if after:
+        nxt = after[0]
+        gap = text[mid:nxt[0]]
+        if before and re.search(r"[.!?]", gap) and "\n" not in gap:
+            return before[-1]
+        return nxt
+    if before:
+        return before[-1]
+    for s in cands:
+        if s[0] <= mid <= s[1]:
+            return s
+    return None
+
+
+def _context_applies_to_span(text, start, end, url_spans=None):
+    """True if a promo/CTA in this URL's paragraph refers to it."""
+    text = text or ""
+    url_spans = list(url_spans or _url_spans(text))
+    para_lo, para_hi = _paragraph_bounds(text, start)
+    # CTAs a couple of lines above the URL still count (bullet lists
+    # sometimes have a blank line before the link).
+    search_lo = para_lo
+    search_hi = para_hi
+    for m in _AD_BLURB_CONTEXT.finditer(text[search_lo:search_hi]):
+        mid = search_lo + m.start()
+        owned = _url_owned_by_context(text, mid, url_spans, para_lo, para_hi)
+        if owned and owned[0] == start and owned[1] == end:
+            return True
+    return False
+
+
+_AFFILIATE_QS = re.compile(
+    r"[?&](ref|referral|aff|affiliate|via|partner)=", re.I)
+
+
+def _host_is_skipped(host):
+    """True if host is a social / shortener / storefront, not a sponsor."""
+    h = re.sub(r"^www\.", "", (host or "").lower().split("/")[0])
+    for p in _SPONSOR_URL_SKIP:
+        p = p.lower()
+        if h == p or h.endswith("." + p):
+            return True
+        if "." not in p and (h == p or h.startswith(p + ".")):
+            return True
+    return False
+
+
+def _sponsors_from_ad_context_urls(text, brands):
+    """Add sponsors from URLs that sit in a promo/CTA/sponsor window."""
+    brands = list(brands or [])
+    existing = {v for b in brands for v in b.get("variants", [])}
+    for um in re.finditer(
+            r"(?<![\w:/.-])(?:https?://)?(?:www\.)?"
+            r"([a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?:/[^\s\"']*)?)",
+            text or "", re.I):
+        domain = um.group(1).lower()
+        host = domain.split("/")[0]
+        if _host_is_skipped(host):
+            continue
+        # Attribute a CTA/promo in this paragraph to the URL it refers
+        # to, not merely the nearest URL (a 'Visit Brand' line after a
+        # related-article link used to claim pubmed / nypost).
+        affiliate = bool(_AFFILIATE_QS.search(um.group(0) + " " + domain))
+        if not affiliate and not _context_applies_to_span(
+                text, um.start(), um.end()):
+            continue
+        root, variants = _sponsor_variants_for_host(host)
+        if not root or len(root) < 4:
+            continue
+        stem = root.split(".")[0]
+        if len(stem) < 4:
+            continue
+        if stem in existing or root in existing:
+            continue
+        existing |= variants
+        brands.append({"label": stem, "variants": variants})
+    return brands
+
+
+def _sponsors_from_brought_to_you(text, brands):
+    """'This episode is brought to you by Acme Widget' / 'Sponsors: X'."""
+    brands = list(brands or [])
+    existing = {v for b in brands for v in b.get("variants", [])}
+    pat = re.compile(
+        r"(?i:(?:this episode is brought to you by|brought to you by|"
+        r"presented by))\s*[:\-–]?\s*"
+        r"([A-Z][\w&']*(?:\s+[A-Z][\w&']*){0,4})"
+    )
+    for m in pat.finditer(text or ""):
+        name = re.sub(r"\s+", " ", m.group(1)).strip(" .,;:-")
+        if not name or len(name) < 3:
+            continue
+        key = name.lower().replace(" ", "")
+        if key in existing or name.lower() in existing:
+            continue
+        if name.lower() in {
+                "our sponsors", "sponsors", "the sponsors",
+                "news", "notes", "today", "episode", "this episode"}:
+            continue
+        variants = {name.lower(), key}
+        for w in name.lower().split():
+            if len(w) >= 4 and w not in {
+                    "plan", "eats", "news", "notes", "media", "show",
+                    "today", "sports", "shop", "free", "official", "site",
+                    "this", "episode", "our", "with"}:
+                variants.add(w)
+        existing |= variants
+        brands.append({"label": name, "variants": variants})
+    return brands
 
 
 def _domain_stem(host):
@@ -1175,12 +1569,33 @@ _MODEL = None
 
 def load_model():
     """Load the base Whisper model once per process (m4): A and B
-    transcription in one episode share it instead of loading twice."""
+    transcription in one episode share it instead of loading twice.
+
+    local_files_only=True (and HF_HUB_OFFLINE=1 at import) made a
+    fresh install fail (README promises an automatic first-run
+    download). Use the cache when present, else download once; set
+    WHISPER_LOCAL_ONLY=1 to forbid network access. cpu_threads is
+    capped (WHISPER_THREADS, Experiment 14)."""
     global _MODEL
-    if _MODEL is None:
-        from faster_whisper import WhisperModel
+    if _MODEL is not None:
+        return _MODEL
+    from faster_whisper import WhisperModel
+    local_only = os.environ.get("WHISPER_LOCAL_ONLY") == "1"
+    try:
         _MODEL = WhisperModel("base", device="cpu", compute_type="int8",
-                              local_files_only=True)
+                              local_files_only=True,
+                              cpu_threads=WHISPER_THREADS)
+    except Exception:
+        if local_only:
+            raise
+        log("whisper 'base' model not cached; downloading")
+        saved = os.environ.pop("HF_HUB_OFFLINE", None)
+        try:
+            _MODEL = WhisperModel("base", device="cpu", compute_type="int8",
+                                  cpu_threads=WHISPER_THREADS)
+        finally:
+            if saved is not None:
+                os.environ["HF_HUB_OFFLINE"] = saved
     return _MODEL
 
 
@@ -1447,10 +1862,365 @@ def transcribe_chunked(mp3_path, work_dir):
     # non-monotonic or duplicated transcript cannot silently change
     # detection (detect_ad_blocks also sorts on entry).
     words = _sorted_words(words)
-    _atomic_json_dump(full, {"words": words, "duration": duration})
+    fill_meta = None
+    if GAP_FILL_ENABLED:
+        # Experiment 14 safety net (off by default, PAD_GAP_FILL=1).
+        words, fill_meta = fill_wordless_gaps(mp3_path, words, duration,
+                                              work_dir, model=model)
+        words = _sorted_words(words)
+    _atomic_json_dump(full, {"words": [list(w) for w in words],
+                             "duration": duration,
+                             "transcribe_config": _current_transcribe_config(),
+                             "gap_fill": fill_meta})
     if audio_sha is not None:
         _write_audio_identity(identity_path, audio_sha, audio_size, duration)
     return words, duration
+
+
+def ensure_transcript(mp3_path, work_dir):
+    """Load a cached transcript, running gap-fill if it is missing."""
+    full = os.path.join(work_dir, "transcript.json")
+    if not os.path.exists(full):
+        return transcribe_chunked(mp3_path, work_dir)
+    with open(full) as f:
+        data = json.load(f)
+    words = [tuple(w) for w in data.get("words") or []]
+    duration = data.get("duration")
+    if not duration:
+        duration = words[-1][1] if words else probe_duration(mp3_path)
+    gf = data.get("gap_fill") or {}
+    backup = os.path.join(work_dir, "transcript_pre_gapfill.json")
+    if not GAP_FILL_ENABLED:
+        # Fill off: return the first-pass words, even if an earlier
+        # filled run left a filled transcript.json behind.
+        if gf and os.path.exists(backup):
+            with open(backup) as f:
+                b = json.load(f)
+            return [tuple(w) for w in b.get("words") or []], float(
+                b.get("duration") or duration)
+        return words, float(duration)
+    if gf.get("version") == GAP_FILL_VERSION:
+        return words, float(duration)
+    chunks = sorted(glob.glob(os.path.join(work_dir, "chunk_*.json")))
+    if gf.get("version") == 2 and (os.path.exists(backup) or chunks):
+        # v2 -> v3: same Whisper output, junk filter only. The pre-fill
+        # words come from the rollback copy, else the cached chunks.
+        if os.path.exists(backup):
+            with open(backup) as f:
+                pre = [tuple(w) for w in (json.load(f).get("words") or [])]
+        else:
+            pre = []
+            for c in chunks:
+                with open(c) as f:
+                    pre.extend(tuple(w[:3]) for w in json.load(f)["words"])
+        words, fill_meta = _refilter_fill(pre, words, gf)
+        data["words"] = [list(w) for w in words]
+        data["gap_fill"] = fill_meta
+        with open(full, "w") as f:
+            json.dump(data, f)
+        return words, float(duration)
+    # Keep a rollback copy of the pre-fill transcript the first time.
+    # If a previous fill version is already in transcript.json, reload
+    # the backup so we do not fill already-filled words.
+    import shutil
+    if os.path.exists(backup):
+        with open(backup) as f:
+            data = json.load(f)
+        words = [tuple(w) for w in data.get("words") or []]
+        duration = data.get("duration") or duration
+    else:
+        shutil.copy2(full, backup)
+    words, fill_meta = fill_wordless_gaps(mp3_path, words, float(duration), work_dir)
+    data["words"] = [list(w) for w in words]
+    data["duration"] = float(duration)
+    data["gap_fill"] = fill_meta
+    with open(full, "w") as f:
+        json.dump(data, f)
+    return words, float(duration)
+
+
+def _iter_wordless_gaps(words, duration, min_gap=GAP_FILL_MIN_S):
+    """Gaps with no word overlap: before the first word, between words, after the last."""
+    duration = float(duration or 0.0)
+    items = sorted((float(w[0]), float(w[1])) for w in (words or []) if w[1] > w[0])
+    if duration <= 0 and items:
+        duration = items[-1][1]
+    out = []
+    if not items:
+        if duration >= min_gap:
+            out.append((0.0, duration))
+        return out
+    if items[0][0] >= min_gap:
+        out.append((0.0, items[0][0]))
+    for i in range(len(items) - 1):
+        gs, ge = items[i][1], items[i + 1][0]
+        if ge - gs >= min_gap:
+            out.append((gs, ge))
+    if duration - items[-1][1] >= min_gap:
+        out.append((items[-1][1], duration))
+    return out
+
+
+def _nonsilent_seconds(audio, sr=16000, thresh_db=GAP_FILL_SILENCE_DB, frame_s=0.05):
+    import numpy as np
+    if audio is None or len(audio) == 0:
+        return 0.0
+    thresh = 10 ** (thresh_db / 20.0)
+    frame = max(1, int(frame_s * sr))
+    n = 0.0
+    for i in range(0, len(audio), frame):
+        fr = audio[i:i + frame]
+        if len(fr) < frame // 2:
+            continue
+        rms = float(np.sqrt(np.mean(fr * fr) + 1e-12))
+        if rms >= thresh:
+            n += len(fr) / sr
+    return n
+
+
+def _load_wav_f32(path, sr=16000):
+    import numpy as np
+    out = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", path, "-ar", str(sr), "-ac", "1",
+         "-f", "f32le", "-acodec", "pcm_f32le", "-"],
+        capture_output=True, check=True).stdout
+    return np.frombuffer(out, dtype=np.float32)
+
+
+def _subtract_silences(span, silences):
+    s, e = span
+    pieces = [(s, e)]
+    for zs, ze in silences or []:
+        nxt = []
+        for a, b in pieces:
+            if ze <= a or zs >= b:
+                nxt.append((a, b))
+            else:
+                if a < zs:
+                    nxt.append((a, min(b, zs)))
+                if ze < b:
+                    nxt.append((max(a, ze), b))
+        pieces = [(a, b) for a, b in nxt if b - a > 0.05]
+    return pieces
+
+
+def _slice_spans(span, max_s):
+    s, e = span
+    if e - s <= max_s:
+        return [(s, e)]
+    out = []
+    t = s
+    while t < e:
+        out.append((t, min(e, t + max_s)))
+        t += max_s
+    return out
+
+
+def _plan_fill_slices(mp3_path, gaps):
+    """Compact ad-sized gaps are filled whole. Longer deserts (music
+    beds, half-transcribed chunks) are scanned with Silero VAD and only
+    the 6-75s speech islands are re-transcribed, so a 3-minute song is
+    not fed to Whisper.
+    """
+    slices = []
+    long = []
+    for g in gaps:
+        if g[1] - g[0] <= GAP_FILL_MAX_DIRECT_S:
+            slices.append(g)
+        else:
+            long.append(g)
+    if not long or not mp3_path or not os.path.exists(mp3_path):
+        return slices
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+    except ImportError:
+        # No VAD available: skip long deserts rather than re-transcribing
+        # minutes of music.
+        return slices
+    # Decode each long desert once (they can be a few minutes).
+    opts = VadOptions(threshold=0.35, min_silence_duration_ms=500,
+                      speech_pad_ms=600)
+    for s, e in long:
+        try:
+            import numpy as np
+            out = subprocess.run(
+                ["ffmpeg", "-v", "error", "-ss", f"{s:.3f}",
+                 "-t", f"{max(0.05, e - s):.3f}", "-i", mp3_path,
+                 "-ar", "16000", "-ac", "1",
+                 "-f", "f32le", "-acodec", "pcm_f32le", "-"],
+                capture_output=True, check=True).stdout
+            audio = np.frombuffer(out, dtype=np.float32)
+        except Exception as exc:
+            log(f"  gap-fill: could not decode long gap {s:.0f}-{e:.0f}s: {exc}")
+            continue
+        try:
+            hits = get_speech_timestamps(audio, opts, sampling_rate=16000)
+        except Exception as exc:
+            log(f"  gap-fill: VAD failed on {s:.0f}-{e:.0f}s: {exc}")
+            continue
+        islands = []
+        for h in hits:
+            hs = s + h["start"] / 16000.0
+            he = s + h["end"] / 16000.0
+            if he - hs < GAP_FILL_MIN_S:
+                continue
+            if islands and hs - islands[-1][1] < 1.0:
+                islands[-1] = (islands[-1][0], he)
+            else:
+                islands.append((hs, he))
+        for hs, he in islands:
+            if he - hs <= GAP_FILL_MAX_DIRECT_S:
+                slices.append((max(s, hs), min(e, he)))
+            else:
+                # A long VAD island (continuous speech the first pass
+                # dropped): take 75s slices of it.
+                slices.extend(_slice_spans((max(s, hs), min(e, he)),
+                                           GAP_FILL_MAX_DIRECT_S))
+    return slices
+
+
+def _keep_fill_words(slice_words, s, e):
+    """True when a gap's re-transcribed words look like real speech.
+
+    Music beds, applause and room tone transcribed in isolation come back
+    as a few stock phrases. Keep a slice only if it has enough words at
+    a speech-like rate, does not loop one sentence, and has no stock
+    hallucination phrase unless it is long dense speech.
+    """
+    n = len(slice_words)
+    dur = max(1e-6, float(e) - float(s))
+    if n < GAP_FILL_MIN_WORDS or n / dur < GAP_FILL_MIN_WPS:
+        return False
+    text = " ".join(str(w[2]).strip() for w in slice_words)
+    sents = [x.strip().lower() for x in re.split(r"[.!?]+", text) if x.strip()]
+    if sents:
+        top = max(sents.count(x) for x in set(sents))
+        if top >= 3 and top / len(sents) >= 0.5:
+            return False
+    if _FILL_HALLUCINATION_RE.search(text):
+        if n < GAP_FILL_DENSE_WORDS or n / dur < GAP_FILL_DENSE_WPS:
+            return False
+    return True
+
+
+def _refilter_fill(pre_words, post_words, meta):
+    """Upgrade a v2 fill (no junk filter) to v3 without re-running Whisper.
+    Every post word inside a listed gap is a fill word (gaps were wordless
+    in the pre-fill transcript)."""
+    keep = [tuple(w) for w in pre_words]
+    pre_set = set(keep)
+    gaps_out = []
+    added = 0
+    for g in meta.get("gaps") or []:
+        gs, ge = float(g["start"]), float(g["end"])
+        ws = [tuple(w) for w in post_words if gs <= float(w[0]) < ge]
+        ws = [w for w in ws if w not in pre_set]
+        if ws and _keep_fill_words(ws, gs, ge):
+            keep.extend(ws)
+            added += len(ws)
+            gaps_out.append({"start": gs, "end": ge, "n_words": len(ws)})
+    keep.sort(key=lambda w: (w[0], w[1]))
+    new = dict(meta)
+    new.update({"version": GAP_FILL_VERSION, "gaps": gaps_out,
+                "n_filled": len(gaps_out), "n_words_added": added,
+                "n_dropped_junk": len(meta.get("gaps") or []) - len(gaps_out),
+                "upgraded_from": meta.get("version")})
+    return keep, new
+
+
+def fill_wordless_gaps(mp3_path, words, duration, work_dir, model=None,
+                       transcribe_fn=None):
+    """Re-transcribe non-silent wordless gaps in isolation and merge.
+
+    Whisper sometimes drops whole windows in the middle of a 180s chunk
+    even though the same clip transcribes cleanly on its own. Only those
+    gaps are re-run; cached chunks are left alone. Returns (words, meta).
+    """
+    import time as _time
+    words = [tuple(w) for w in (words or [])]
+    duration = float(duration or 0.0)
+    gaps = _iter_wordless_gaps(words, duration, min_gap=GAP_FILL_MIN_S)
+    slices = _plan_fill_slices(mp3_path, gaps)
+    meta = {
+        "version": GAP_FILL_VERSION,
+        "n_gaps": len(gaps),
+        "n_slices": 0,
+        "n_filled": 0,
+        "n_words_added": 0,
+        "n_skipped_silent": 0,
+        "elapsed_s": 0.0,
+        "gaps": [],
+    }
+    if not slices or not mp3_path or not os.path.exists(mp3_path):
+        return words, meta
+    os.makedirs(work_dir, exist_ok=True)
+    if transcribe_fn is None:
+        if model is None:
+            model = load_model()
+        def transcribe_fn(wav_path):
+            segments, _ = transcribe_file(
+                model, wav_path, word_timestamps=True, language="en", beam_size=5,
+                vad_filter=False)
+            out = []
+            for seg in segments:
+                for w in (seg.words or []):
+                    out.append((w.start, w.end, w.word))
+            return out
+    t0 = _time.time()
+    added = []
+    fill_dir = os.path.join(work_dir, "gap_fill")
+    os.makedirs(fill_dir, exist_ok=True)
+    for s, e in slices:
+        wav = os.path.join(fill_dir, f"gap_{s:.0f}_{e:.0f}.wav")
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-ss", f"{s:.3f}",
+                 "-t", f"{max(0.05, e - s):.3f}", "-i", mp3_path,
+                 "-ar", "16000", "-ac", "1", wav],
+                check=True)
+            audio = _load_wav_f32(wav)
+            ns = _nonsilent_seconds(audio)
+            if ns < GAP_FILL_MIN_NONSILENT_S:
+                meta["n_skipped_silent"] += 1
+                if os.path.exists(wav):
+                    os.remove(wav)
+                continue
+            cwords = transcribe_fn(wav)
+        except Exception as exc:
+            log(f"  gap-fill {s:.0f}-{e:.0f}s failed: {exc}")
+            if os.path.exists(wav):
+                os.remove(wav)
+            continue
+        if os.path.exists(wav):
+            os.remove(wav)
+        shifted = []
+        for ws, we, wt in cwords:
+            # Keep words that land inside the gap (plus a 0.15s padding).
+            abs_s, abs_e = ws + s, we + s
+            if abs_e <= s - 0.15 or abs_s >= e + 0.15:
+                continue
+            shifted.append((max(s, abs_s), min(e, abs_e) if abs_e > s else abs_e, wt))
+        meta["n_slices"] += 1
+        if shifted and not _keep_fill_words(shifted, s, e):
+            meta["n_dropped_junk"] = meta.get("n_dropped_junk", 0) + 1
+            shifted = []
+        if shifted:
+            added.extend(shifted)
+            meta["n_filled"] += 1
+            meta["n_words_added"] += len(shifted)
+            meta["gaps"].append({"start": s, "end": e, "n_words": len(shifted)})
+            log(f"  gap-fill {s:.0f}-{e:.0f}s: +{len(shifted)} words")
+    try:
+        os.rmdir(fill_dir)
+    except OSError:
+        pass
+    if added:
+        words = sorted(list(words) + added, key=lambda w: (w[0], w[1]))
+    meta["elapsed_s"] = round(_time.time() - t0, 2)
+    if meta["n_filled"] or meta["n_skipped_silent"]:
+        log(f"  gap-fill: added {meta['n_words_added']} words in "
+            f"{meta['n_filled']} gaps ({meta['elapsed_s']}s)")
+    return words, meta
 
 
 def find_silences(mp3_path, work_dir, min_dur=1.5):
@@ -1468,8 +2238,19 @@ def find_silences(mp3_path, work_dir, min_dur=1.5):
 
 
 def norm_words(words):
-    """Whitespace-normalized lowercase words for matching (indices align)."""
-    return [re.sub(r"\s+", " ", w[2]).strip().lower() for w in words]
+    """Whitespace-normalized lowercase words for matching (indices align).
+
+    Leading '#' is stripped: BLAB word timestamps prefix many tokens
+    with a hash ('#thank', '#sponsors'), which otherwise hides opening
+    cues, CTAs, and brand variants from startswith / exact-token checks.
+    Trailing punctuation is kept so thanks_end can see '.!?'.
+    """
+    out = []
+    for w in words:
+        s = re.sub(r"\s+", " ", w[2]).strip().lower()
+        s = s.lstrip("#")
+        out.append(s)
+    return out
 
 
 def _sorted_words(words):
@@ -1991,6 +2772,265 @@ def _strip_own_identity_labels(blocks, sponsors, own_identity):
     return out
 
 
+
+def _refine_tail_is_adlike(words, nw, ev_end, e, label=None):
+    """True if the span after the last mention's sentence still looks like ad copy.
+
+    The sign-off sentence itself often contains 'sponsoring' ("thank you to
+    granola for sponsoring the show") and must not be treated as mid-pod
+    sales talk, or a real ending will not be trimmed.
+    """
+    start_after = ev_end
+    for st, en, toks, _ in _sentence_spans(words, nw):
+        if st <= ev_end <= en:
+            start_after = en
+            break
+    toks = []
+    for i, w in enumerate(words):
+        if start_after < w[0] <= e:
+            toks.append(nw[i] if i < len(nw) else "")
+    if not toks:
+        return False
+    if _span_has_commercial(toks) or _span_has_open(toks):
+        return True
+    # A later brand.com / slash URL with no phrase wrapper.
+    if any(any(s in t for s in ADISH_TLDS) for t in toks):
+        return True
+    if label and "underwrite" in str(label).lower() and _span_is_underwrite_body(toks):
+        return True
+    return False
+
+
+def _should_inward_refine_end(e, ev_end, words, nw, label=None):
+    """Whether to pull a block end in toward the last mention's evidence.
+
+    A tail that is still underwriting or commercial is never trimmed
+    (Up First Squarespace after a Rosetta Stone URL). Short non-adlike
+    tails are refined; long tails are refined only when they no longer
+    look like the same ad, so mid-pod promo codes do not cut off a
+    later brand in the same read.
+    """
+    if e < ev_end:
+        return False
+    if _refine_tail_is_adlike(words, nw, ev_end, e, label):
+        return False
+    if (e - ev_end) <= 30.0:
+        return True
+    return True
+
+
+def _last_adlike_end(words, nw, ev_end, e, label=None):
+    """End of the last still-commercial sentence at or after ev_end, else ev_end.
+
+    Used when method-segment ends are missing, so a post-growth show-talk
+    tail can still be trimmed back to the read.
+    """
+    uw = bool(label and "underwrite" in str(label).lower())
+    last = ev_end
+    sents = _sentence_spans(words, nw)
+
+    def _is_ad(toks):
+        return (
+            _span_has_commercial(toks)
+            or _span_has_open(toks)
+            or any(any(s in t for s in ADISH_TLDS) for t in toks)
+            or (uw and _span_is_underwrite_body(toks))
+        )
+
+    for i, (st, en, toks, _) in enumerate(sents):
+        if en <= ev_end or st >= e:
+            continue
+        if _is_ad(toks) or st <= ev_end:
+            last = max(last, min(en, e))
+        elif st > ev_end:
+            later = any(_is_ad(z[2]) and z[0] < e for z in sents[i + 1:])
+            if uw and later:
+                continue
+            break
+    return last
+
+
+def _block_ev_end(s, e, l, words, nw, listed_sponsors, sponsors):
+    sp_part = l.split(":")[-1].strip().lower()
+    match = None
+    for group in (listed_sponsors, sponsors):
+        for sp in group or []:
+            if sp["label"].lower() == sp_part:
+                match = sp
+                break
+        if match is not None:
+            break
+    variants = match["variants"] if match else [sp_part]
+    hits = find_mentions(nw, variants)
+    inblock = [words[h][0] for h in hits if s <= words[h][0] <= e]
+    return max(inblock) if inblock else None
+
+
+def _inward_refine_ends(blocks, words, nw, edge_cands, listed_sponsors, sponsors, tag="refine end"):
+    """Pull block ends in when the tail after the last mention is show talk."""
+    out = []
+    for s, e, l in blocks:
+        ev_end = _block_ev_end(s, e, l, words, nw, listed_sponsors, sponsors)
+        if ev_end is None or not _should_inward_refine_end(e, ev_end, words, nw, l):
+            out.append((s, e, l))
+            continue
+        ends = [ce for _, ce in edge_cands if ev_end <= ce <= e]
+        if ends:
+            ne = min(ends)
+        else:
+            ne = _last_adlike_end(words, nw, ev_end, e, l)
+        if ne < e and ne > s:
+            log(f"  {tag} '{l}': {e:.0f}s -> {ne:.0f}s")
+            e = ne
+        out.append((s, e, l))
+    return out
+
+
+
+def _extend_edge_through_leading_gap(blocks, words, nw):
+    """Pull a post-roll start back through leading music/silence.
+
+    Science Vs speech starts ~30s after the host sign-off, but the DAI
+    slot includes the music bed. Only do this when the block itself
+    does not already open with a cue ('stay tuned' already marks the
+    start — pulling back would add the credits gap and inflate early
+    start error, as on Up First).
+    """
+    if not blocks or not words:
+        return blocks
+    ep = words[-1][1]
+    if ep < 180.0:
+        return blocks
+    sents = _sentence_spans(words, nw)
+    out = []
+    for s, e, l in blocks:
+        at_post = s >= ep - EDGE_MARGIN or e >= ep - 30.0
+        if not at_post:
+            out.append((s, e, l))
+            continue
+        # Don't pull back when the block already starts on an opening cue.
+        opening = False
+        for z in sents:
+            if z[1] < s - 0.05:
+                continue
+            if z[0] > s + 1.5:
+                break
+            if _span_has_open(z[2]):
+                opening = True
+                break
+        if opening:
+            out.append((s, e, l))
+            continue
+        t0 = s
+        prevs = [z for z in sents if z[1] <= t0 + 0.05]
+        if prevs and t0 - prevs[-1][1] <= 2.0 and not _span_has_host_boundary(prevs[-1][2]):
+            t0 = prevs[-1][0]
+            prevs = [z for z in sents if z[1] <= t0 + 0.05]
+        if prevs and t0 - prevs[-1][1] >= 5.0 and not any(
+                prevs[-1][1] < w[0] < t0 for w in words):
+            ns = prevs[-1][1]
+            if ns < s:
+                log(f"  extend post-roll silence '{l}': {s:.0f}s -> {ns:.0f}s")
+                s = ns
+        out.append((s, e, l))
+    return out
+
+
+
+
+def _span_is_show_contact(tokens):
+    """Listener tip-lines and show inboxes are not advertisements."""
+    punct = '.,!?;:\'"'
+    win = " ".join(tok.strip(punct) for tok in tokens)
+    win = win.replace(" -", "-").replace("- ", "-")
+    return any(p in win for p in (
+        "tip line", "tips at", "gmail.com", "gmail .com",
+        "we want to hear from you", "send anything you've got",
+        "our tip line", "at gmail",
+    ))
+
+
+def _extend_blocks_to_edge_candidates(blocks, candidates, words):
+    """Grow a heatmap island to the full overlapping edge/underwrite span."""
+    if not blocks or not candidates or not words:
+        return blocks
+    ep = words[-1][1]
+    if ep < 180.0:
+        return blocks
+    edge_cands = [
+        (s, e, l, m) for s, e, l, m in candidates
+        if m in ("edge", "underwrite") and (s <= EDGE_MARGIN or e >= ep - EDGE_MARGIN)
+    ]
+    out = []
+    for s, e, l in blocks:
+        for cs, ce, cl, cm in edge_cands:
+            if cs < e + 1.0 and ce > s - 1.0:
+                ns, ne = min(s, cs), max(e, ce)
+                if ne - ns > MAX_AD_LEN:
+                    continue
+                if (ns, ne) != (s, e):
+                    log(f"  extend edge candidate '{l}': {s:.0f}s-{e:.0f}s -> {ns:.0f}s-{ne:.0f}s")
+                    s, e = ns, ne
+        out.append((s, e, l))
+    return out
+
+
+
+
+def _block_floor(s, e, l, duration):
+    """Length floor for a finished block (C2 / final re-check)."""
+    methods = set(str(l).split(":", 1)[0].split("/")) if ":" in str(l) else set()
+    if duration >= 180 and methods & {"edge", "underwrite"} and \
+            (s <= EDGE_MARGIN or e >= duration - EDGE_MARGIN):
+        return EDGE_MIN_AD_LEN
+    return HEATMAP_MIN_AD_LEN
+
+
+def _final_floor_recheck(blocks, pre_stage, duration):
+    out = []
+    for s, e, l in blocks:
+        floor = _block_floor(s, e, l, duration)
+        # 10% tolerance: the snap legitimately moves an edge a pause or
+        # a sentence inward; C2 is about blocks refined FAR below the
+        # floor. On Unsubscribe 286/287 the strict floor restored two
+        # short DAI blocks (14.9s, 28.5s) to worse pre-stage edges.
+        if e - s >= floor * (1.0 - FINAL_FLOOR_TOLERANCE) - 0.05:
+            out.append((s, e, l))
+            continue
+        srcs = [(ps, pe, pl) for ps, pe, pl in pre_stage if ps < e and pe > s]
+        if len(srcs) == 1 and srcs[0][1] - srcs[0][0] > e - s:
+            ps, pe, pl = srcs[0]
+            # A split left several final blocks inside this one pre-stage
+            # span: the short piece is the tail of a deliberate split, not
+            # a refined-away block. Restoring would re-glue the gap the
+            # split removed (Vergecast Shopify read: 1826-1856 + a 59s
+            # restored middle). Drop the fragment instead.
+            if sum(1 for bs, be, _ in blocks
+                   if bs < pe and be > ps and (bs, be) != (s, e)) >= 1:
+                log(f"  final floor '{l}': {s:.1f}s-{e:.1f}s below {floor:.0f}s; "
+                    f"dropped (fragment of a split pre-stage span {ps:.1f}s-{pe:.1f}s)")
+                continue
+            # Do not restore over a neighbouring final block.
+            lo = max([be for bs, be, _ in blocks if be <= s] + [ps])
+            hi = min([bs for bs, be, _ in blocks if bs >= e] + [pe])
+            # The restored span must clear a floor itself. A split or
+            # merge can relabel an edge block (losing the edge/underwrite
+            # method that earned the lower floor); restore its own label
+            # then, so the title says why it was kept.
+            for lab in (l, pl):
+                if hi - lo >= _block_floor(lo, hi, lab, duration) - 0.05:
+                    log(f"  final floor '{l}': {s:.1f}s-{e:.1f}s below {floor:.0f}s; "
+                        f"restoring pre-stage edges {lo:.1f}s-{hi:.1f}s as '{lab}'")
+                    out.append((lo, hi, lab))
+                    break
+            else:
+                log(f"  final floor '{l}': {s:.1f}s-{e:.1f}s below {floor:.0f}s; "
+                    f"dropped (pre-stage span {lo:.1f}s-{hi:.1f}s also below floor)")
+        else:
+            log(f"  final floor '{l}': {s:.1f}s-{e:.1f}s below {floor:.0f}s; "
+                f"dropped ({len(srcs)} pre-stage sources)")
+    return out
+
 def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
                      own_domains=None, candidates_out=None, own_identity=None,
                      audio_duration=None):
@@ -2076,6 +3116,25 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     # m13: sort + dedupe once here so every method below (and the
     # words[-1] duration sites) sees non-decreasing starts.
     words = _sorted_words(words)
+    if not words:
+        return [], []
+
+    def _sanitize_sponsors(items):
+        out = []
+        for sp in items or []:
+            variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "")
+            if variants:
+                out.append({**sp, "variants": variants})
+        return out
+
+    listed_sponsors = _sanitize_sponsors(list(sponsors or []))
+    auto = _sanitize_sponsors(discover_autosponsors(words, own_domains, listed_sponsors))
+    if auto:
+        log("  auto-sponsors: " + ", ".join(a["label"] for a in auto))
+        sponsors = listed_sponsors + auto
+    else:
+        sponsors = listed_sponsors
+
     # Run each method independently, collecting (start, end, label, method)
     # Empty transcript: no detection is possible, and the chapter
     # method (plus the words[-1] sites below) would index words[-1]
@@ -2105,6 +3164,11 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         candidates.extend([(s, e, l, 'voice') for s, e, l in _method_voice(words, mp3_path)])
         candidates.extend([(s, e, l, 'reverb') for s, e, l in _method_reverb(words, mp3_path)])
     candidates.extend([(s, e, l, 'history-preroll') for s, e, l in _method_history_preroll(words)])
+    candidates.extend([(s, e, l, 'underwrite') for s, e, l in _method_underwrite(words, silences)])
+    if EDGE_ADLIKE_ENABLED:
+        candidates.extend([(s, e, l, 'edge') for s, e, l in _method_edge_adlike(words, silences)])
+    if WORDLESS_VOTE:
+        candidates.extend([(s, e, l, 'wordless') for s, e, l in _method_wordless_gap(words, silences, mp3_path)])
 
     if not candidates:
         if candidates_out is not None:
@@ -2242,9 +3306,20 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     duration = _horizon
     votes = [0] * duration
     vote_detail = [[] for _ in range(duration)]  # which methods voted
+    # Votes count DISTINCT METHODS per second, not candidate segments:
+    # one method emitting overlapping segments (e.g. cta firing once per
+    # repeated URL mention of the same brand) must not fake "2+ methods
+    # agree" on its own.
+    voted = [set() for _ in range(duration)]
     for s, e, label, method in candidates:
-        for sec in range(int(s), min(int(e) + 1, duration)):
-            votes[sec] += 1
+        for sec in range(max(0, int(s)), min(int(e) + 1, duration)):
+            if not DISTINCT_METHOD_VOTES:
+                # main's behaviour: every candidate segment is a vote (a
+                # brand with a bare and a dotted variant votes twice).
+                votes[sec] += 1
+            elif method not in voted[sec]:
+                voted[sec].add(method)
+                votes[sec] += 1
             vote_detail[sec].append((method, label))
 
     # High-confidence: 2+ methods agree. Merge contiguous.
@@ -2263,7 +3338,13 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
             in_block = False
             be = sec
             dur = be - bs
-            if HEATMAP_MIN_AD_LEN <= dur <= MAX_AD_LEN:
+            # Produced edge spots (pre/post-roll, underwriting) may be
+            # as short as EDGE_MIN_AD_LEN at the episode edges.
+            _edge_vote = bool(block_methods & {"edge", "underwrite"})
+            _at_edge = (duration >= 180 and _edge_vote
+                        and (bs <= EDGE_MARGIN or be >= duration - EDGE_MARGIN))
+            _min = EDGE_MIN_AD_LEN if _at_edge else HEATMAP_MIN_AD_LEN
+            if _min - 0.05 <= dur <= MAX_AD_LEN:
                 # T2-N7 guard: a block that only reaches the floor
                 # because of votes past the last transcribed word
                 # (its 2+-vote run inside the word horizon is below
@@ -2273,7 +3354,7 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
                 # spoken URL and a voice/reverb anomaly past the last
                 # word is a sign-off cross-promo, not a paid ad: drop
                 # it (it stays a suspect, as before N7).
-                if min(be, _word_horizon) - bs < HEATMAP_MIN_AD_LEN and \
+                if min(be, _word_horizon) - bs < _min and \
                         not (block_methods & _CONTENT_METHODS):
                     log(f"  heatmap {bs:.0f}s-{be:.0f}s ({dur:.0f}s) votes={sorted(block_methods)} dropped: horizon-dependent, no content evidence")
                 else:
@@ -2283,8 +3364,12 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     if in_block:
         be = duration
         dur = be - bs
-        if HEATMAP_MIN_AD_LEN <= dur <= MAX_AD_LEN:
-            if min(be, _word_horizon) - bs < HEATMAP_MIN_AD_LEN and \
+        _edge_vote = bool(block_methods & {"edge", "underwrite"})
+        _at_edge = (duration >= 180 and _edge_vote
+                    and (bs <= EDGE_MARGIN or be >= duration - EDGE_MARGIN))
+        _min = EDGE_MIN_AD_LEN if _at_edge else HEATMAP_MIN_AD_LEN
+        if _min - 0.05 <= dur <= MAX_AD_LEN:
+            if min(be, _word_horizon) - bs < _min and \
                     not (block_methods & _CONTENT_METHODS):
                 log(f"  heatmap {bs:.0f}s-{be:.0f}s ({dur:.0f}s) votes={sorted(block_methods)} dropped: horizon-dependent, no content evidence")
             else:
@@ -2314,6 +3399,11 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         else:
             merged_blocks.append((bs, be, l))
     blocks = merged_blocks
+    # Voice often covers only the first 15s of a produced post-roll
+    # (Daily Show McDonald's), so the 2-vote heatmap island ends early
+    # and the rest of the edge candidate is never promoted. Extend an
+    # overlapping edge/underwrite candidate out to its full span.
+    blocks = _extend_blocks_to_edge_candidates(blocks, candidates, words)
 
     # Sponsor-anchor check (2026-10-27): a heat-map block labeled with a
     # description sponsor must sit within 10s of an actual mention of
@@ -2329,7 +3419,7 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     for bs, be, l in blocks:
         sp_part = l.split(':')[-1].strip().lower()
         match = None
-        for sp in sponsors:
+        for sp in listed_sponsors:
             if sp['label'].lower() == sp_part:
                 match = sp
                 break
@@ -2450,11 +3540,70 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
             # Skip if already covered by a heatmap block
             if any(s < be and e > bs for bs, be, _ in blocks):
                 continue
-            # Skip duplicates (same label already added)
-            if any(label == l for _, _, l in blocks):
+            # Skip duplicates (same label already added). Heat-map labels
+            # are 'methods:label', so compare the label part.
+            if any(label.split(':')[-1] == l.split(':')[-1] for _, _, l in blocks):
                 continue
             blocks.append((s, e, label))
             log(f"  single-method '{label}': {method} {s:.1f}s-{e:.1f}s ({dur:.0f}s)")
+
+    # Promote a single-vote brand-orphan when a CTA, opening cue, or
+    # promo also lands near a mention of that sponsor. Orphans alone
+    # have too many false positives (they stay on the suspect reel);
+    # a nearby lexical ad signal is enough corroboration to mark.
+    # Measured 2026-11-15: several 12-ep BLAB misses (bitbox, USAA,
+    # magicspoon) were suspects with a CTA/cue in the same window.
+    ORPHAN_CORROBORATE_PAD = 15.0
+    for s, e, label, method in candidates:
+        if method != 'brand-orphan':
+            continue
+        dur = e - s
+        if not (MIN_AD_LEN <= dur <= MAX_AD_LEN):
+            continue
+        if any(s < be and e > bs for bs, be, _ in blocks):
+            continue
+        sp_part = label.split(':')[-1].strip().lower()
+        variants = []
+        for sp in sponsors:
+            if sp['label'].lower() == sp_part:
+                variants = list(sp.get('variants') or [])
+                break
+        mention_times = []
+        if variants:
+            for h in find_mentions(_nw_heat, variants):
+                # Only mentions inside this orphan window: with one
+                # window per sponsor (Muse M11 densest cluster) the
+                # episode-wide mention span made "near a mention" cover
+                # the whole episode (Radiolab show-name orphan).
+                if s <= words[h][0] <= e:
+                    mention_times.append(words[h][0])
+        if not mention_times:
+            mention_times = [(s + e) / 2]
+        core_s = min(mention_times) - ORPHAN_CORROBORATE_PAD
+        core_e = max(mention_times) + ORPHAN_CORROBORATE_PAD
+        # Brand mentions themselves are not corroboration — they are
+        # why the orphan exists. Require a CTA / cue / promo / URL /
+        # sign-off near a mention (no brand-variant matching).
+        if not (_adish_in_window(words, _nw_heat, core_s, core_e, None)
+                or _has_opening_cue(words, _nw_heat, core_s, core_e)
+                or _has_signoff(words, _nw_heat, core_s, core_e)):
+            continue
+        if any(label.split(':')[-1] == l.split(':')[-1] for _, _, l in blocks):
+            continue
+        # Mentions spread over many minutes (seed: 441s) are not a
+        # single ad. Promote only a tight window, or skip.
+        ORPHAN_PROMOTE_MAX = 150.0
+        if dur > ORPHAN_PROMOTE_MAX:
+            ns = min(mention_times) - 30.0
+            ne = max(mention_times) + 30.0
+            if not (MIN_AD_LEN <= ne - ns <= ORPHAN_PROMOTE_MAX):
+                log(f"  skip wide brand-orphan '{label}': {s:.1f}s-{e:.1f}s "
+                    f"({dur:.0f}s, mentions span too wide)")
+                continue
+            s, e, dur = ns, ne, ne - ns
+        blocks.append((s, e, label))
+        log(f"  promote brand-orphan '{label}': {s:.1f}s-{e:.1f}s "
+            f"({dur:.0f}s, CTA/cue/promo near mention)")
 
     # Brand-orphan merge (2026-11-09, SB-eval improvement 6, validated
     # on 25 SponsorBlock-anchored episodes):
@@ -2528,6 +3677,46 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
                 blocks[_bi] = (_ns, _ne, _bl)
             break
 
+    # Edge promotion (2026-11-15, DAI preroll/postroll): a single
+    # underwrite, url, or produced-spot edge vote in the first or last
+    # EDGE_MARGIN seconds is enough to mark. Mid-episode those methods
+    # stay corroborating-only. V4V donation vocabulary nearby is a veto.
+    # A mid-episode content URL in the first 90s still needs commercial
+    # or underwriting language so it is not marked on location alone.
+    _ep_end_t = words[-1][1]
+    # Short clips (unit tests, trailers) have no meaningful 90s edge.
+    ep_end_too_short = _ep_end_t < 180.0
+    for s, e, label, method in candidates:
+        if method not in ('url', 'underwrite', 'edge'):
+            continue
+        if not (s <= EDGE_MARGIN or e >= _ep_end_t - EDGE_MARGIN):
+            continue
+        dur = e - s
+        if not (EDGE_MIN_AD_LEN - 0.6 <= dur <= MAX_AD_LEN):
+            continue
+        if ep_end_too_short:
+            continue
+        if any(s < be and e > bs for bs, be, _ in blocks):
+            continue
+        mid_i, mid_t = 0, (s + e) / 2
+        for i, w in enumerate(words):
+            if w[0] >= mid_t:
+                mid_i = i
+                break
+        if _v4vish_near(_nw_heat, mid_i):
+            continue
+        if method == 'url':
+            # A spoken URL is already why this candidate exists;
+            # _adish_in_window is then true of almost every URL
+            # window (the TLD itself). Demand an opening or a real
+            # commercial CTA so show-jingle vanity URLs are not
+            # promoted as post-rolls.
+            if not (_has_opening_cue(words, _nw_heat, s, e)
+                    or _window_has_strong_commercial(words, _nw_heat, s, e)):
+                continue
+        blocks.append((s, e, f"{method}:{label}"))
+        log(f"  promote edge '{label}': {method} {s:.1f}s-{e:.1f}s ({dur:.0f}s)")
+
     # Mention-span cap (2026-10-27): orphan padding (+-45s) and cluster
     # pause-snapping inflate blocks with surrounding content (Unsubscribe
     # 286: 312s over-cut across 4 blocks). Trim each sponsor-identified
@@ -2538,7 +3727,7 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     for s, e, l in blocks:
         sp_part = l.split(':')[-1].strip().lower()
         match = None
-        for sp in sponsors:
+        for sp in listed_sponsors:
             if sp['label'].lower() == sp_part:
                 match = sp
                 break
@@ -2584,24 +3773,41 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     for s, e, l in blocks:
         _os, _oe = s, e
         sp_part = l.split(':')[-1].strip().lower()
-        match = None
-        for sp in sponsors:
+        listed_match = None
+        for sp in listed_sponsors:
             if sp['label'].lower() == sp_part:
-                match = sp
+                listed_match = sp
                 break
+        match = listed_match
+        if match is None:
+            for sp in sponsors:
+                if sp['label'].lower() == sp_part:
+                    match = sp
+                    break
         variants = match['variants'] if match else [sp_part]
         hits = find_mentions(nw, variants)
         inblock = [words[h][0] for h in hits if s <= words[h][0] <= e]
         if inblock:
             ev_start, ev_end = min(inblock), max(inblock)
-            starts = [cs for cs, _ in edge_cands if s <= cs <= ev_start]
-            if starts:
-                ns = max(starts)
-                if ns != s:
-                    log(f"  refine start '{l}': {s:.0f}s -> {ns:.0f}s")
-                    s = ns
+            # Starts stay raw for auto / unlisted brands: inward refine
+            # walks up to a method segment at the closing URL.
+            if listed_match is not None:
+                starts = [cs for cs, _ in edge_cands if s <= cs <= ev_start]
+                if starts:
+                    ns = max(starts)
+                    if ns != s:
+                        log(f"  refine start '{l}': {s:.0f}s -> {ns:.0f}s")
+                        s = ns
+            # Inward end refine: always pull in when the last mention
+            # is near the current end (<=30s). A longer tail is kept
+            # only when it is still ad-like (another brand, CTA, or
+            # sales talk in a multi-brand pod — e.g. code robin at
+            # 1970s in a 1894–2076 Bitbox + CoinVigilante read). A
+            # long tail of show talk is trimmed even past 30s, so a
+            # grown granola/SerpAPI end cannot sit 40–100s past the
+            # sign-off.
             ends = [ce for _, ce in edge_cands if ev_end <= ce <= e]
-            if ends:
+            if ends and _should_inward_refine_end(e, ev_end, words, nw, l):
                 ne = min(ends)
                 if ne != e:
                     log(f"  refine end '{l}': {e:.0f}s -> {ne:.0f}s")
@@ -2617,8 +3823,65 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         refined.append((s, e, l))
     blocks = refined
 
+    # Final boundary snap (2026-11-04): every step above works on raw
+    # method segments, integer-second heat-map runs, and +-30s mention
+    # caps, so final edges routinely landed mid-word / mid-sentence or
+    # skipped the opening cue and the sign-off. Snap each edge to a real
+    # sentence/pause break, pulling in a nearby opening cue and thanks
+    # sign-off, without ever cutting off an in-block brand mention.
+    # Runs last inside detect_ad_blocks so sharpness is scored on the
+    # snapped edges. Later process_episode steps (xep corroboration,
+    # dynamic slots, split rescue) may still move edges afterwards.
+    _pre_stage = sorted(blocks)
+    blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
+    # Grow a confirmed URL/CTA fragment out to the full read, join
+    # multi-brand pods (including gaps up to 180s when the in-between
+    # text is still ad-like), then split a block that glued two
+    # mid-rolls across a return to the show. Re-snap the new edges
+    # with the same truncation-aware snap.
+    _pre_grow_ends = [e for _, e, _ in blocks]
+    blocks = _grow_confirmed_fragments(words, nw, silences, sorted(blocks))
+    blocks = _merge_lexical_pods(blocks, max_gap=90.0, words=words, nw=nw)
+    if SPLIT_GLUED_ENABLED:
+        blocks = _split_glued_midrolls(words, nw, blocks)
+    blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
+    # Snap can pull a grown end back to a mid-pod sign-off and leave
+    # the next brand in the same read unmerged (synth-015 Base44 +
+    # KubeCon). Re-merge after snap; the content-boundary check
+    # prevents re-gluing a split-off overgrowth (u7ecuuwssic).
+    blocks = _merge_lexical_pods(blocks, max_gap=90.0, words=words, nw=nw)
+    # Growth can walk past a sign-off after the earlier end-refine has
+    # already run (granola +39s / +99s on spliced). Trim show-talk tails
+    # now, then re-snap so the new end still sits on a sentence/pause.
+    # Only blocks whose end the growth/pod stages actually moved out are
+    # re-trimmed. An end no stage grew was already refined above, where a
+    # trim that left the block below its floor was reverted on purpose
+    # (Lex Fridman SB: 2715-2750 'below floor; keeping original edges');
+    # re-trimming it here undid that and moved ~5s ends inward.
+    if POST_GROW_REFINE_ALL:
+        blocks = _inward_refine_ends(
+            sorted(blocks), words, nw, edge_cands, listed_sponsors, sponsors,
+            tag="post-grow refine end")
+    else:
+        _grown = [b for b in blocks
+                  if not any(abs(b[1] - pe) <= 1.0 for pe in _pre_grow_ends)]
+        _kept = [b for b in blocks if b not in _grown]
+        blocks = _kept + _inward_refine_ends(
+            sorted(_grown), words, nw, edge_cands, listed_sponsors, sponsors,
+            tag="post-grow refine end")
+    blocks = _extend_edge_through_leading_gap(sorted(blocks), words, nw)
+    blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
+    # Final floor re-check (C2 for the stages above; Muse review of
+    # PR #5): snap / grow / split / refine can move edges inward, and
+    # _snap_block_edges has no floor of its own. A block that ends up
+    # below its floor (HEATMAP_MIN_AD_LEN; EDGE_MIN_AD_LEN for an
+    # edge/underwrite block at the episode edges) and shorter than the
+    # pre-stage block it came from gets that block's edges back, as C2
+    # does; with no single pre-stage source it is dropped.
+    blocks = _final_floor_recheck(sorted(blocks), _pre_stage, duration)
+
     # Final length validation (M25): the same-label and brand-orphan
-    # merges above can push a block past MAX_AD_LEN. Drop over-long
+    # merges and the fragment growth / pod merge above can push a block past MAX_AD_LEN. Drop over-long
     # blocks — a clamp would invent an edge with no evidence, and
     # every other duration gate in this file drops.
     _checked = []
@@ -2697,6 +3960,608 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     return scored, suspects
 
 
+SNAP_WINDOW = 6.0        # max distance an edge may move to reach a break
+CUE_LOOKBACK = 20.0      # inward cue search (trim host talk already in the block)
+# Outward cue/sign-off search is capped so an already-early start cannot
+# be pulled 20–30s earlier (nIYX92DDbzs, ySyQ7VmlrBI on snap-diag-v2b).
+CUE_LOOKBACK_OUTWARD = 8.0
+# Max inward cue/sign-off jump when the edge looks mid-read, unless a
+# long pause marks a true opening/ending. Shorter than this (the 10s
+# overshoot diagnostic) must still be allowed; the 15–23s mid-read
+# jumps (1QMZ1Mht27k, B33Xbmu1CBk) must not.
+CUE_INWARD_WHEN_UNCERTAIN = 12.0
+SIGNOFF_LOOKAHEAD = 20.0  # inward sign-off search
+SIGNOFF_LOOKAHEAD_OUTWARD = 8.0
+ADISH_WINDOW = 6.0
+MID_SENTENCE_GAP = 0.4
+
+# CTA / promo / URL language used to tell "the ad continues just
+# outside this edge" from ordinary host talk (see find_url_mentions).
+ADISH_PHRASES = [
+    ("go", "to"), ("visit",), ("check", "out"), ("head", "to"),
+    ("head", "over", "to"), ("give", "it", "a", "try", "at"),
+    ("try", "at"), ("sign", "up", "at"), ("sign", "up"),
+    ("get", "it", "at"), ("available", "at"),
+    ("use", "code"), ("promo", "code"), ("coupon", "code"),
+    ("discount", "code"), ("use", "promo"),
+    ("this", "message", "comes", "from"),
+    ("supporters", "include"),
+    ("messages", "from", "our", "sponsors"),
+    ("learn", "more", "at"),
+    ("learn", "more"),
+    ("more", "information"),
+    ("terms", "apply"),
+    ("terms", "and", "conditions"),
+    ("participation", "may", "vary"),
+    ("for", "a", "limited", "time"),
+    ("limited", "time"),
+]
+ADISH_WORDS = {
+    "sponsor", "sponsored", "sponsors", "advertiser", "advertisement",
+    "promo", "promocode", "coupon", "discount",
+    "www", "http", "https", "dotcom",
+    "underwriting",
+}
+ADISH_TLDS = (".com", ".net", ".org", ".io", ".co", ".tv", ".fm")
+# Return-to-content / topic-shift phrases: a block that already
+# contains one of these near an edge has overshot into host talk.
+TOPIC_SHIFT_PHRASES = [
+    "welcome back", "we're back", "we are back",
+    "now back", "back to the show", "back to the topic",
+    "back to our", "anyway",
+    "ok back", "okay back",
+]
+
+
+def _xep_part(label):
+    # Labels can be None: the slot flow legitimately emits unnamed
+    # dynamic slots; a None label has no sponsor part (m12 — the same
+    # guard split_rescue._part already has).
+    if not label:
+        return ""
+    return label.split(":")[-1].strip().lower().replace(" ", "")
+
+
+def _word_breaks(words, silences):
+    """Clean break points between words: [(t_start_side, t_end_side, i)].
+    i = index of the word AFTER the break. A break is a sentence end
+    (.!?) or a gap >= 0.5s / silence. Times are placed inside the gap so
+    neither neighbouring word is clipped."""
+    sil = sorted(silences or [])
+    out = []
+    for i in range(1, len(words)):
+        a, b = words[i - 1], words[i]
+        gap = b[0] - a[1]
+        sentence = a[2].strip().endswith((".", "!", "?"))
+        in_sil = any(ss <= b[0] and se >= a[1] for ss, se in sil
+                     if ss <= b[0] + 1)
+        if sentence or gap >= 0.5 or in_sil:
+            out.append((max(a[1], b[0] - 0.15), min(b[0], a[1] + 0.15), i))
+    return out
+
+
+
+def _avoid_mid_word(words, t, side, allow_outward=True):
+    """If t falls strictly inside a word, move it to a word edge.
+
+    Default: nearest edge (not a systematic outward push). When
+    allow_outward is False (already-wide edges), only the inward
+    edge is used: start moves to the word end, end to the word start.
+    Edges already in a gap stay put.
+    """
+    for w in words:
+        if w[0] < t < w[1]:
+            if not allow_outward:
+                return w[1] if side == "start" else w[0]
+            return w[0] if (t - w[0]) <= (w[1] - t) else w[1]
+    return t
+
+
+def _token_is_urlish(tok):
+    t = (tok or "").lower().strip(".,!?;:")
+    if t in ADISH_WORDS or t in ("dot", "slash"):
+        return True
+    if any(s in t for s in ADISH_TLDS):
+        return True
+    return False
+
+
+def _adish_in_window(words, nw, t0, t1, variants=None):
+    """True if CTA / URL / promo / brand / cue language occurs in [t0, t1]."""
+    skip = {"ad", "x", ""}
+    variants = [v.lower() for v in (variants or []) if v and v not in skip]
+    for j, w in enumerate(words):
+        if w[1] < t0:
+            continue
+        if w[0] > t1:
+            break
+        tok = nw[j] if j < len(nw) else ""
+        if _token_is_urlish(tok):
+            return True
+        if any(v and len(v) >= 4 and (v == tok or v in tok or tok in v)
+               for v in variants):
+            return True
+        if any(" ".join(nw[j:j + 6]).startswith(c) for c in OPEN_CUES):
+            return True
+        for ph in ADISH_PHRASES:
+            n = len(ph)
+            if j + n <= len(nw) and tuple(nw[j:j + n]) == ph:
+                return True
+        win = " ".join(nw[j:j + 8])
+        if "percent off" in win or "off your" in win:
+            return True
+        if tok.startswith("thank") and ("support" in win or "sponsor" in win):
+            return True
+        if tok == "code" and j >= 1 and nw[j - 1] in ("use", "promo"):
+            return True
+        # 1-800 / 1-888 style toll-free CTAs
+        if tok == "1" and j + 1 < len(nw) and nw[j + 1].lstrip("-") in (
+                "800", "888", "877", "866", "855", "844", "833"):
+            return True
+    return False
+
+
+def _is_mid_word(words, t):
+    return any(w[0] < t < w[1] for w in words)
+
+
+def _is_mid_sentence(words, t, side):
+    """True if t sits inside a spoken sentence, not at a .!? or a pause."""
+    prev = nxt = None
+    for w in words:
+        if w[1] <= t + 1e-6:
+            prev = w
+        elif nxt is None:
+            nxt = w
+            if w[0] < t < w[1]:
+                # t is inside this word — treat it as the current token
+                if prev is None or w[0] >= (prev[1] if prev else 0):
+                    # keep prev as the previous word; nxt is the overlapping one
+                    pass
+            break
+    def _sent_end(w):
+        return bool(w) and w[2].strip().endswith((".", "!", "?"))
+
+    if side == "start":
+        if prev is None:
+            return False
+        if _sent_end(prev):
+            return False
+        if t - prev[1] >= MID_SENTENCE_GAP:
+            return False
+        if nxt is not None and (nxt[0] - prev[1]) >= MID_SENTENCE_GAP:
+            return False
+        return True
+    # end: mid-sentence if we have not yet reached a sentence-final
+    # word or a pause, and speech continues after t
+    cur = None
+    for w in words:
+        if w[0] < t <= w[1] or w[0] <= t < w[1]:
+            cur = w
+            break
+        if w[1] <= t:
+            cur = w
+        if w[0] >= t and cur is not w:
+            break
+    if cur is None:
+        return False
+    if _sent_end(cur) and t >= cur[1] - 0.05:
+        return False
+    # pause after the current word
+    after = None
+    for w in words:
+        if w[0] >= cur[1] - 1e-9 and w is not cur:
+            after = w
+            break
+    if after is not None and (after[0] - cur[1]) >= MID_SENTENCE_GAP and t >= cur[1] - 0.05:
+        return False
+    if not _sent_end(cur):
+        if after is None:
+            return t < cur[1]  # inside the last word of the transcript
+        return (after[0] - cur[1]) < MID_SENTENCE_GAP
+    return False
+
+
+def _clean_break_near(breaks, t, side, tol=0.4):
+    idx = 0 if side == "start" else 1
+    return any(abs(b[idx] - t) <= tol for b in breaks)
+
+
+def _long_pause_beside(words, t, side, min_gap=0.8, tol=0.5):
+    """True if a >=min_gap inter-word silence sits just before (start)
+    or just after (end) t — the usual shape of a true ad opening/ending,
+    unlike a mid-read 'our sponsor' that continues the same sentence."""
+    prev = None
+    for w in words:
+        if side == "start":
+            if abs(w[0] - t) <= tol and prev is not None:
+                return (w[0] - prev[1]) >= min_gap
+            if w[0] > t + tol:
+                return False
+        else:
+            if prev is not None and abs(prev[1] - t) <= tol:
+                return (w[0] - prev[1]) >= min_gap
+            if w[0] > t + tol + 1:
+                return False
+        prev = w
+    return False
+
+
+def _sentence_boundary(breaks, t, side):
+    """Nearest sentence/pause break at or outward of t, if any."""
+    if side == "start":
+        cands = [b[0] for b in breaks if b[0] <= t]
+        return max(cands) if cands else None
+    cands = [b[1] for b in breaks if b[1] >= t]
+    return min(cands) if cands else None
+
+
+def _has_opening_cue(words, nw, t0, t1):
+    hits = []
+    for j, w in enumerate(words):
+        if w[0] < t0:
+            continue
+        if w[0] > t1:
+            break
+        if any(" ".join(nw[j:j + 6]).startswith(c) for c in OPEN_CUES):
+            hits.append((w[0], j))
+    return hits
+
+
+def _has_signoff(words, nw, t0, t1):
+    hits = []
+    for j, w in enumerate(words):
+        if w[0] < t0:
+            continue
+        if w[0] > t1:
+            break
+        win = " ".join(nw[j:j + 10])
+        if nw[j].startswith("thank") and ("support" in win or "sponsor" in win):
+            hits.append((thanks_end(words, nw, j), j))
+    return hits
+
+
+def _topic_shift_in(words, nw, t0, t1):
+    """True if a return-to-content phrase starts in [t0, t1].
+
+    'go/head back to ...' (a CTA) is not a topic shift.
+    """
+    for j, w in enumerate(words):
+        if w[0] < t0:
+            continue
+        if w[0] > t1:
+            break
+        if j and nw[j - 1] in ("go", "head", "jump"):
+            continue
+        win = " ".join(nw[j:j + 6])
+        if any(win.startswith(p) for p in TOPIC_SHIFT_PHRASES):
+            return True
+        # bare "back to" after a soft return ("ok, back to cooking")
+        if tuple(nw[j:j + 2]) == ("back", "to") and nw[j:j + 3] != ["back", "to", "you"]:
+            if j and nw[j - 1] in ("go", "head", "jump", "sign"):
+                continue
+            return True
+    return False
+
+
+def _classify_edge(words, nw, breaks, s, e, side, variants):
+    """Return (allow_outward, mode) for one edge.
+
+    mode is 'full' (cue/ad-ish just outside: pause-snap in SNAP_WINDOW),
+    'sentence' (mid-sentence/word only: extend to the current sentence
+    boundary), or 'wide' (already covers the read or sits in content:
+    inward snaps only).
+    """
+    t = s if side == "start" else e
+    mid = _is_mid_word(words, t) or _is_mid_sentence(words, t, side)
+    clean = _clean_break_near(breaks, t, side)
+    if side == "start":
+        ad_out = _adish_in_window(words, nw, t - ADISH_WINDOW, t, variants)
+        cues_out = _has_opening_cue(words, nw, t - CUE_LOOKBACK_OUTWARD, t - 1e-6)
+        cues_in_near = _has_opening_cue(
+            words, nw, t + 1e-6, min(e, t + SNAP_WINDOW))
+        cues_in_far = _has_opening_cue(
+            words, nw, t + SNAP_WINDOW, min(e, t + CUE_LOOKBACK))
+        topic_in = _topic_shift_in(words, nw, t, min(e, t + SNAP_WINDOW + 2.0))
+        strong_trunc = ad_out or bool(cues_out)
+        # A cue 15–20s inside is not evidence this start is already
+        # late into host talk when the edge itself is mid-sentence.
+        wide_cue = bool(cues_in_near) or (bool(cues_in_far) and not mid)
+        strong_wide = (wide_cue or topic_in) and not strong_trunc
+    else:
+        ad_out = _adish_in_window(words, nw, t, t + ADISH_WINDOW, variants)
+        so_out = _has_signoff(words, nw, t + 1e-6, t + SIGNOFF_LOOKAHEAD_OUTWARD)
+        so_in_near = _has_signoff(
+            words, nw, max(s, t - SNAP_WINDOW), t - 1e-6)
+        so_in_far = _has_signoff(
+            words, nw, max(s, t - SIGNOFF_LOOKAHEAD), t - SNAP_WINDOW)
+        topic_in = _topic_shift_in(
+            words, nw, max(s, t - SNAP_WINDOW - 2.0), t)
+        strong_trunc = ad_out or bool(so_out)
+        wide_so = bool(so_in_near) or (bool(so_in_far) and not mid)
+        strong_wide = (wide_so or topic_in) and not strong_trunc
+    if strong_wide:
+        return False, "wide"
+    if strong_trunc:
+        return True, "full"
+    # Mid-sentence / mid-word without a cue or ad-ish language just
+    # outside is ambiguous (ad body vs host talk). Treating it as
+    # truncated and extending to the sentence boundary recovered
+    # mid-read ≤5s 31.2% → 44.9% but raised overshoot mean
+    # 9.32s → 10.31s (snap-diag-trunc-v1), past the 0.3s keep
+    # budget. Outward stays limited to "full". Mid-word is still
+    # fixed when the mode is wide (inward-only).
+    return False, "wide"
+
+
+def _nearest_break(breaks, target, side, window=SNAP_WINDOW, prefer=None):
+    idx = 0 if side == "start" else 1
+    cands = [b for b in breaks if abs(b[idx] - target) <= window]
+    if prefer == "not_after" and side == "start":
+        pref = [b for b in cands if b[0] <= target + 0.5]
+        if pref:
+            cands = pref
+    elif prefer == "not_before" and side == "end":
+        pref = [b for b in cands if b[1] >= target - 0.5]
+        if pref:
+            cands = pref
+    if not cands:
+        return None
+    return min(cands, key=lambda b: abs(b[idx] - target))[idx]
+
+
+def _snap_block_edges(words, nw, silences, blocks, sponsors):
+    """Snap detected ad edges, truncation-aware.
+
+    Per edge, decide whether the block looks truncated (mid-sentence /
+    mid-word, opening cue or ad-ish language just outside, missed
+    sign-off) or already wide (edge in content-like talk, cue/sign-off
+    already inside). Extend outward only when truncated; when wide,
+    only inward snaps to a cue, sign-off, or a pause that does not
+    drop ad-ish language. Outward cue lookback is capped at
+    CUE_LOOKBACK_OUTWARD (8s) so an already-early start cannot be
+    pulled 20–30s earlier.
+
+    Unconditioned ±SNAP_WINDOW sentence snaps on already-wide edges
+    were measured and rejected (TESTS.md entry 4; snap-diag-v1b
+    overshoot median 10.00s → 10.24s, 612 worse / 326 better).
+    Constraints: never move an edge past an in-block brand mention;
+    never create overlaps; leave a block unchanged if the snapped
+    span would shrink below 5s.
+    """
+    if not words or not blocks:
+        return blocks
+    breaks = _word_breaks(words, silences)
+    out = []
+    for s, e, l in blocks:
+        sp_part = l.split(':')[-1].strip().lower()
+        variants = [sp_part]
+        for sp in sponsors:
+            if sp['label'].lower() == sp_part:
+                variants = sp['variants']
+                break
+        # "ad" / "x" are diagnostic placeholders, not brand names
+        if sp_part in ("ad", "x"):
+            variants = []
+        ments = [words[h] for h in find_mentions(nw, variants)
+                 if s <= words[h][0] <= e] if variants else []
+        first_m = min((m[0] for m in ments), default=None)
+        last_m = max((m[1] for m in ments), default=None)
+
+        allow_out_s, mode_s = _classify_edge(
+            words, nw, breaks, s, e, "start", variants)
+        allow_out_e, mode_e = _classify_edge(
+            words, nw, breaks, s, e, "end", variants)
+
+        # --- start
+        # Leading host-speech trim: an opening cue *inside* the block
+        # (before the first brand mention) is the true start.
+        target_s = s
+        cue_lo = s - CUE_LOOKBACK_OUTWARD if allow_out_s else s
+        cue_hi = s + SNAP_WINDOW
+        # Inward cue search (host-talk trim) is only for already-wide
+        # starts. A truncated / mid-read start must not jump inward to
+        # a later cue deep in the read (1QMZ1Mht27k: 507s -> 523s,
+        # GT 499s, a mid-read "sponsor" 16s past the edge).
+        if not allow_out_s:
+            if first_m is not None:
+                cue_hi = max(cue_hi, first_m)
+            cue_hi = max(cue_hi, min(e, s + CUE_LOOKBACK))
+            # Host-talk prefixes can run 20–30s before an underwriting
+            # cue (Indicator). Search a bit further; the prefix-is-show
+            # guard below rejects a mid-read cue in ad copy.
+            cue_hi = max(cue_hi, min(e, s + 30.0))
+            if first_m is not None and first_m >= s:
+                cue_hi = min(cue_hi, first_m)
+        found_cue = False
+        for j, w in enumerate(words):
+            if w[0] < cue_lo:
+                continue
+            if w[0] > cue_hi:
+                break
+            if any(" ".join(nw[j:j + 6]).startswith(c) for c in OPEN_CUES):
+                target_s = w[0]
+                found_cue = True
+                break
+        # A cue far inside the block is later ad copy when speech
+        # runs continuously into it. A long pause just before the
+        # cue is the shape of a true opening (overshoot trim).
+        if found_cue and target_s > s + CUE_INWARD_WHEN_UNCERTAIN:
+            mid_like = (allow_out_s or _is_mid_word(words, s)
+                        or _is_mid_sentence(words, s, "start")
+                        or _adish_in_window(words, nw, s - ADISH_WINDOW, s, variants))
+            opening_like = _long_pause_beside(words, target_s, "start")
+            # Prefix is host/show talk, not ad body: allow the longer
+            # inward jump (underwriting often starts 15–30s after a
+            # leftover early edge). A mid-read "sponsor" in ad copy
+            # still has ad-ish language in the skipped span, so the
+            # 12s cap still holds there.
+            # Only an underwriting cue (not a mid-read "sponsor" /
+            # "brought to you by") may jump more than 12s, and only
+            # when the skipped prefix has no ad-ish language.
+            underwrite_at_cue = any(
+                " ".join(nw[j:j + 8]).startswith(c)
+                for j, w in enumerate(words)
+                if abs(w[0] - target_s) <= 0.6
+                for c in UNDERWRITE_CUES
+            )
+            prefix_is_show = (
+                underwrite_at_cue
+                and not _adish_in_window(words, nw, s, target_s - 1e-6, variants)
+                and not _has_opening_cue(words, nw, s, target_s - 1e-6)
+            )
+            if prefix_is_show and target_s - s <= 45.0:
+                pass  # keep: underwriting cue after host/show talk
+            elif mid_like and not opening_like:
+                found_cue = False
+                target_s = s
+            elif not prefix_is_show:
+                # A later opening in the same pod (Science Vs Tremfya
+                # then "this message comes from Petivity") must not
+                # pull the start inward past the first brand.
+                found_cue = False
+                target_s = s
+
+        ns = s
+        if found_cue or mode_s == "full":
+            snapped = _nearest_break(
+                breaks, target_s, "start", prefer="not_after")
+            ns = snapped if snapped is not None else target_s
+        elif mode_s == "sentence":
+            bound = _sentence_boundary(breaks, s, "start")
+            if bound is not None and s - SNAP_WINDOW <= bound <= s:
+                ns = bound
+            else:
+                ns = _avoid_mid_word(words, s, "start", allow_outward=True)
+        else:
+            # wide: nearest mid-word fix (not inward-only: that bias
+            # turned mid-read cuts mid-word into even later starts).
+            # Optional inward pause if the prefix is a return-to-content cue.
+            ns = _avoid_mid_word(words, s, "start", allow_outward=True)
+            pause_hi = s + SNAP_WINDOW
+            if first_m is not None:
+                pause_hi = min(pause_hi, first_m)
+            inward = [b[0] for b in breaks if s < b[0] <= pause_hi]
+            pick = None
+            for t_in in inward:
+                if _adish_in_window(words, nw, s, t_in, variants):
+                    continue
+                # only drop a prefix that already contains a return-to-content cue
+                if not _topic_shift_in(words, nw, s, t_in):
+                    continue
+                pick = t_in
+                break
+            if pick is not None:
+                ns = pick
+        # Already-wide starts never pause/cue earlier than s (a snap
+        # around an inward cue can otherwise pick a break just before
+        # s). A nearest mid-word fix of the original edge may sit
+        # slightly before s still on the same word — that is allowed.
+        if not allow_out_s:
+            floor = s
+            if _is_mid_word(words, s):
+                floor = next(w[0] for w in words if w[0] < s < w[1])
+            ns = max(ns, floor)
+        if first_m is not None and ns > first_m:
+            ns = min(s, first_m)
+        ns = _avoid_mid_word(words, ns, "start", allow_outward=True)
+
+        # --- end
+        target_e = e
+        # Truncated ends may look a little inward for a sign-off just
+        # behind the cut, but not 10–20s back to an earlier thanks
+        # (B33Xbmu1CBk: 967s -> 952s, GT 974s).
+        if allow_out_e:
+            so_lo = e - SNAP_WINDOW
+        else:
+            so_lo = e - SIGNOFF_LOOKAHEAD
+            if last_m is not None:
+                so_lo = min(so_lo, last_m)
+        so_hi = e + SIGNOFF_LOOKAHEAD_OUTWARD if allow_out_e else e
+        found_signoff = False
+        for j, w in enumerate(words):
+            if w[0] < so_lo:
+                continue
+            if w[0] > so_hi:
+                break
+            win = " ".join(nw[j:j + 10])
+            if nw[j].startswith("thank") and ("support" in win or "sponsor" in win):
+                target_e = thanks_end(words, nw, j)
+                found_signoff = True
+                break
+        if found_signoff and target_e < e - CUE_INWARD_WHEN_UNCERTAIN:
+            mid_like = (allow_out_e or _is_mid_word(words, e)
+                        or _is_mid_sentence(words, e, "end")
+                        or _adish_in_window(words, nw, e, e + ADISH_WINDOW, variants))
+            ending_like = _long_pause_beside(words, target_e, "end")
+            if mid_like and not ending_like:
+                found_signoff = False
+                target_e = e
+
+        ne = e
+        if found_signoff or mode_e == "full":
+            snapped = _nearest_break(
+                breaks, target_e, "end", prefer="not_before")
+            ne = snapped if snapped is not None else target_e
+        elif mode_e == "sentence":
+            bound = _sentence_boundary(breaks, e, "end")
+            if bound is not None and e <= bound <= e + SNAP_WINDOW:
+                ne = bound
+            else:
+                ne = _avoid_mid_word(words, e, "end", allow_outward=True)
+        else:
+            ne = _avoid_mid_word(words, e, "end", allow_outward=True)
+            pause_lo = e - SNAP_WINDOW
+            if last_m is not None:
+                pause_lo = max(pause_lo, last_m)
+            inward = [b[1] for b in breaks if pause_lo <= b[1] < e]
+            pick = None
+            for t_in in reversed(inward):  # nearest to e, walking inward
+                if _adish_in_window(words, nw, t_in, e, variants):
+                    continue
+                if not _topic_shift_in(words, nw, t_in, e):
+                    continue
+                pick = t_in
+                break
+            if pick is not None:
+                ne = pick
+        if not allow_out_e:
+            ceil = e
+            if _is_mid_word(words, e):
+                ceil = next(w[1] for w in words if w[0] < e < w[1])
+            ne = min(ne, ceil)
+        if last_m is not None and ne < last_m:
+            ne = max(e, last_m)
+        if SNAP_END_NO_INWARD and not found_signoff and ne < e:
+            # SB-25: a sentence/pause snap that pulls an end INWARD without
+            # a spoken sign-off lands a few seconds before the labelled end
+            # (Lex Fridman 2750 -> 2746). Keep the detector's end.
+            ne = e
+        ne = _avoid_mid_word(words, ne, "end", allow_outward=True)
+        # Don't collapse a block to a stub, but don't undo a cue /
+        # sign-off / truncation snap just because the remaining read
+        # is under 5s (short ads + inward host-talk trim).
+        if ne - ns < 2.0:
+            ns, ne = s, e
+        elif ne - ns < 5.0 and not (found_cue or found_signoff
+                                    or mode_s == "full" or mode_e == "full"):
+            if e - s >= 5.0:
+                ns, ne = s, e
+        if (round(ns, 1), round(ne, 1)) != (round(s, 1), round(e, 1)):
+            log(f"  snap '{l}': {s:.1f}-{e:.1f}s -> {ns:.1f}-{ne:.1f}s")
+        out.append((ns, ne, l))
+    # never let snapping create overlaps between neighbours
+    out.sort()
+    for k in range(1, len(out)):
+        ps, pe, pl = out[k - 1]
+        cs, ce, cl = out[k]
+        if cs < pe:
+            mid = (pe + cs) / 2
+            out[k - 1] = (ps, mid, pl)
+            out[k] = (mid, ce, cl)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Cross-episode recurrence, POSITIVE direction only (2026-11-11, KEPT)
 # Port of the SB-eval xep_corroborate variant
@@ -2727,15 +4592,6 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
 # detector-only edges and slots override where they gate.
 XEP_MAX_EXT = 90.0
 XEP_MIN_OVERLAP_S = 5.0
-
-
-def _xep_part(label):
-    # Labels can be None: the slot flow legitimately emits unnamed
-    # dynamic slots; a None label has no sponsor part (m12 — the same
-    # guard split_rescue._part already has).
-    if not label:
-        return ""
-    return label.split(":")[-1].strip().lower().replace(" ", "")
 
 
 def _apply_xep_corroboration(blocks, words, sponsors, silences,
@@ -2931,6 +4787,401 @@ def _method_history_preroll(words):
     return [(ws, we, 'history-prior')]
 
 
+def _cue_index_in(nw, j, cues):
+    """If a cue from `cues` starts at nw[j], return the cue, else None."""
+    for cue in cues:
+        k = len(cue.split())
+        _w = [w.strip(".,!?;:'\"") for w in nw[j:j + k]]
+        if " ".join(_w) == cue:
+            return cue
+    return None
+
+
+def _span_has_host_boundary(tokens):
+    clean = [tok.strip('.,!?;:\'"') for tok in tokens]
+    win = " ".join(clean)
+    if any(p in win for p in HOST_BOUNDARY_PHRASES):
+        return True
+    # "Hey, Lulu here." — host reclaims the mic after a preroll.
+    if clean and clean[0] in ("hey", "hi", "hello") and "here" in clean[1:6]:
+        return True
+    # Show credits / pack-up: "This has been a Comedy Central podcast."
+    if "podcast" in clean and "this has been a" in win:
+        return True
+    return False
+
+
+def _method_underwrite(words, silences):
+    """Method 'underwrite': NPR-style underwriting and 'messages from
+    our sponsors' openings (2026-11-15, DAI edge misses).
+
+    Corroborating vote everywhere; may mark alone only at episode
+    edges (see the edge-promotion pass in detect_ad_blocks). Segment
+    runs from the cue (or the pause just before it) through following
+    ad-like sentences, stopping at a host intro/outro, a topic shift,
+    V4V vocabulary, or 180s.
+    """
+    if not words:
+        return []
+    nw = norm_words(words)
+    sents = _sentence_spans(words, nw)
+    hits = []
+    seen = set()
+    for j in range(len(nw)):
+        if _cue_index_in(nw, j, UNDERWRITE_CUES) is None:
+            continue
+        if j in seen:
+            continue
+        cue_t = words[j][0]
+        # Snap back to the pause/sentence start just before the cue,
+        # but never more than 8s (don't swallow the previous item).
+        start = cue_t
+        for z in reversed(sents):
+            if z[1] <= cue_t + 0.05 and cue_t - z[0] <= 8.0:
+                # Only take the sentence if the cue sits in it
+                if z[0] <= cue_t <= z[1] + 0.05:
+                    start = z[0]
+                break
+        for p_start, p_end in reversed(get_pauses(words, silences)):
+            if p_end <= cue_t and p_end >= cue_t - 8 and (p_end - p_start) >= 0.5:
+                start = p_end
+                break
+        start = max(0.0, start)
+        # Walk forward while the text stays underwriting/ad-like.
+        end = words[min(j + 8, len(words) - 1)][1]
+        rejects = 0
+        for z in sents:
+            if z[1] <= cue_t:
+                continue
+            if z[0] > start + 180.0:
+                break
+            if _span_has_host_boundary(z[2]) or _span_has_shift(z[2]) or _v4vish_near(nw, z[3]):
+                break
+            if (_span_has_open(z[2]) or _span_has_commercial(z[2])
+                    or _span_has_signoff(z[2])
+                    or _span_is_underwrite_body(z[2])
+                    or _span_is_adlike(z[2], set(), {}, {})):
+                end = z[1]
+                rejects = 0
+                # mark words in this sentence so a later cue in the
+                # same break does not start a second overlapping span
+                for k in range(z[3], min(z[3] + max(len(z[2]), 1), len(nw))):
+                    seen.add(k)
+            else:
+                if _underwrite_lookahead_ok(sents, z):
+                    end = z[1]
+                    continue
+                rejects += 1
+                # Preroll/post-roll underwriting often has 2–4
+                # sentences of founder or book-promo copy before the
+                # next CTA (Up First, Radiolab).
+                at_edge = start <= EDGE_MARGIN or z[1] >= words[-1][1] - EDGE_MARGIN
+                if rejects >= (4 if at_edge else 2):
+                    break
+        if end - start < EDGE_MIN_AD_LEN:
+            # still keep a short cue window if the cue itself is near
+            # the start or end — the edge floor is applied later
+            end = max(end, min(words[-1][1], start + EDGE_MIN_AD_LEN))
+        if end - start < 8:
+            continue
+        # Don't invent a span past the episode
+        end = min(end, words[-1][1])
+        hits.append((start, end, "underwrite"))
+        seen.add(j)
+    # Merge overlapping underwrite spans (one break, several cues)
+    hits.sort()
+    merged = []
+    for s, e, l in hits:
+        if merged and s <= merged[-1][1] + 5:
+            ps, pe, pl = merged[-1]
+            merged[-1] = (ps, max(pe, e), pl)
+        else:
+            merged.append((s, e, l))
+    return merged
+
+
+# Lexical hooks for produced spots with no URL and no underwriting cue
+# (Daily Show McDonald's/Coke post-roll). "now at" is only kept when
+# the next token is not a function/time word ("now at this point").
+_EDGE_NOW_AT_STOP = {
+    "this", "that", "the", "a", "an", "my", "our", "your", "his", "her",
+    "its", "their", "time", "point", "least", "most", "home", "work",
+    "school", "night", "last", "first", "all", "some", "any", "which",
+    "what", "when", "where", "how", "here", "there",
+}
+_EDGE_AD_PHRASES = (
+    ("participation", "may", "vary"),
+    ("terms", "apply"),
+    ("terms", "and", "conditions"),
+    ("available", "nationwide"),
+    ("order", "now"),
+    ("shop", "now"),
+    ("buy", "now"),
+    ("learn", "more", "at"),
+    ("for", "a", "limited", "time"),
+    ("limited", "time"),
+    ("that", "deserves", "a"),
+    ("extra", "value", "meal"),
+)
+
+
+
+_WEAK_EDGE_COMMERCIAL = {
+    ("go", "to"), ("visit",), ("check", "out"), ("head", "to"),
+    ("head", "over", "to"), ("learn", "more"), ("sign", "up"),
+}
+
+
+def _edge_commercial_is_weak(tokens):
+    """True when the only commercial evidence is a directional CTA
+    with no spoken URL or stronger promo language."""
+    clean = [tok.strip('.,!?;:\'"').lower() for tok in tokens]
+    tlds = {s.lstrip(".") for s in ADISH_TLDS}
+    for i, tok in enumerate(clean):
+        raw = tokens[i] if i < len(tokens) else tok
+        if any(s in (raw or "").lower() for s in ADISH_TLDS):
+            return False
+        if tok in tlds and i > 0 and clean[i - 1] == "dot":
+            return False
+        if tok in ADISH_WORDS or tok == "slash":
+            return False
+        for ph in ADISH_PHRASES:
+            if tuple(clean[i:i + len(ph)]) == ph and ph not in _WEAK_EDGE_COMMERCIAL:
+                return False
+    return True
+
+
+def _edge_sentence_is_produced(tokens):
+    """True if a sentence looks like a produced spot, not host talk."""
+    if _span_is_show_contact(tokens) or _span_has_host_boundary(tokens):
+        return False
+    if _span_has_open(tokens, extras=False):
+        return True
+    # "why go to Google?" is ordinary show talk; 'go to' / 'visit' /
+    # 'learn more' only count as produced with a URL or stronger CTA.
+    if _span_has_commercial(tokens) and not _edge_commercial_is_weak(tokens):
+        return True
+    clean = [tok.strip('.,!?;:\'"').lower() for tok in tokens]
+    for i, tok in enumerate(clean):
+        for ph in _EDGE_AD_PHRASES:
+            if tuple(clean[i:i + len(ph)]) == ph:
+                return True
+        if (tok in ("now", "only") and i + 1 < len(clean) and clean[i + 1] == "at"
+                and (i + 2 >= len(clean) or clean[i + 2] not in _EDGE_NOW_AT_STOP)):
+            return True
+        # Product lockups in URL-less post-rolls (Daily Show Coke).
+        if tok in ("coca", "coca-cola", "mcdonalds", "mcdonald"):
+            return True
+    return False
+
+
+def _method_edge_adlike(words, silences):
+    """Method 'edge': produced-ad language at the episode start or end.
+
+    Corroborating vote only in the first/last EDGE_MARGIN seconds, so
+    mid-episode show talk cannot seed a block. Marks alone only via
+    the edge-promotion pass, and only when the span is strongly
+    ad-like (underwriting is handled by _method_underwrite; this
+    covers URL-less product spots and disclaimer tails).
+    """
+    if not words:
+        return []
+    nw = norm_words(words)
+    ep_end = words[-1][1]
+    # Trailers and short unit-test clips have no distinct 90s edge.
+    if ep_end < 180.0:
+        return []
+    sents = _sentence_spans(words, nw)
+    results = []
+
+    def _sent_v4v(tokens):
+        win = " ".join(tok.strip('.,!?;:\'"') for tok in tokens)
+        if any(p in win for p in (
+                "no sponsors", "no product placement", "no ads",
+                "fighting for value", "fightin' for value", "fightin for value",
+                "there are no ad")):
+            return True
+        for tok in tokens:
+            if tok in _V4VISH_NEAR or "donat" in tok or "boostagram" in tok:
+                return True
+        return False
+
+    for region in ((0.0, min(EDGE_MARGIN, ep_end)),
+                   (max(0.0, ep_end - EDGE_MARGIN), ep_end)):
+        rs, re = region
+        # Seed on produced sentences. Fill forward (and only a tight
+        # <=2s step backward) so credits in the last 90s are not
+        # swallowed (Daily Show was briefly marked 1953–2043).
+        def _v4v_just_behind(z, window=25.0):
+            for z2 in sents:
+                if z2[1] > z[0] + 0.05:
+                    continue
+                if z[0] - z2[1] > window:
+                    continue
+                if _sent_v4v(z2[2]) or _v4vish_near(nw, z2[3]):
+                    return True
+            return False
+
+        def _host_outro_ahead(z, window=90.0):
+            for z2 in sents:
+                if z2[0] < z[1] - 0.05:
+                    continue
+                if z2[0] > z[1] + window:
+                    break
+                if _span_has_host_boundary(z2[2]):
+                    return True
+            return False
+
+        def _produced_beyond_url(tokens):
+            if _span_has_open(tokens, extras=False):
+                return True
+            clean = [tok.strip('.,!?;:\'"').lower() for tok in tokens]
+            for i, tok in enumerate(clean):
+                for ph in _EDGE_AD_PHRASES:
+                    if tuple(clean[i:i + len(ph)]) == ph:
+                        return True
+                if tok in ("coca", "coca-cola", "mcdonalds", "mcdonald"):
+                    return True
+            return False
+
+        def _cue_in_region(z):
+            if not _span_has_open(z[2], extras=False):
+                return None
+            cue_t = _opening_cue_time(words, z)
+            return cue_t if rs - 0.05 <= cue_t <= re + 0.05 else None
+
+        def _in_region_produced(z):
+            """Produced evidence that actually sits in this edge region.
+
+            A mid-roll 'we are sponsored by…' glued onto a 100s unpunctuated
+            show-talk sentence will overlap the first 90s (Tailscale on
+            synth-014) — only the in-region prefix may seed a preroll.
+            """
+            toks = []
+            i = z[3]
+            ntok = len(z[2])
+            while i < len(words) and (i - z[3]) < ntok and words[i][0] <= re + 0.05:
+                if words[i][0] >= rs - 0.05:
+                    toks.append(z[2][i - z[3]])
+                i += 1
+            if not toks:
+                return False
+            return _edge_sentence_is_produced(toks)
+
+        seeds = []
+        for z in sents:
+            in_reg = z[1] >= rs and z[0] <= re
+            produced = (_edge_sentence_is_produced(z[2])
+                        and not _sent_v4v(z[2])
+                        and not _span_has_host_boundary(z[2])
+                        and not _v4vish_near(nw, z[3])
+                        and not _v4v_just_behind(z))
+            # Run-on sentence starting in the first 90s whose only
+            # opening cue is a mid-roll after the edge region.
+            if produced and (z[0] < rs or z[1] > re):
+                if _cue_in_region(z) is None and not _in_region_produced(z):
+                    produced = False
+            # A guest show-URL just before "tune in next time" is an
+            # outro plug, not a post-roll (V4V roundtable).
+            if produced and not _produced_beyond_url(z[2]) and _host_outro_ahead(z):
+                produced = False
+            if in_reg and produced:
+                seeds.append(z)
+        groups = []
+        for seed in seeds:
+            if groups and seed[0] - groups[-1][-1][1] <= 8.0:
+                last_end = groups[-1][-1][1]
+                for z in sents:
+                    if last_end < z[0] < seed[0] and not (
+                            _sent_v4v(z[2]) or _span_has_host_boundary(z[2])
+                            or _v4vish_near(nw, z[3])):
+                        groups[-1].append(z)
+                    elif z[0] >= seed[0]:
+                        break
+                groups[-1].append(seed)
+            else:
+                groups.append([seed])
+        for cluster in groups:
+            ce = cluster[-1][1]
+            last_prod = cluster[-1][1]
+            for z in sents:
+                if z[0] <= ce:
+                    continue
+                if z[0] > re:
+                    break
+                if z[1] < rs:
+                    continue
+                if (_sent_v4v(z[2]) or _span_has_host_boundary(z[2])
+                        or _v4vish_near(nw, z[3])):
+                    break
+                if z[0] - ce <= 8.0:
+                    produced_z = _edge_sentence_is_produced(z[2])
+                    # Don't walk a minute of sign-offs after a show
+                    # URL (V4V roundtable lightningthrashes.com).
+                    # Allow a short non-produced tail so "that deserves
+                    # a..." between Daily Show product lines is kept.
+                    if not produced_z and z[0] - last_prod > 20.0:
+                        break
+                    cluster.append(z)
+                    ce = z[1]
+                    if produced_z:
+                        last_prod = z[1]
+                else:
+                    break
+            # Tight backward only: same-read continuation, not credits.
+            cs = cluster[0][0]
+            for z in reversed(sents):
+                if z[1] >= cs:
+                    continue
+                if z[1] < rs:
+                    break
+                if (_sent_v4v(z[2]) or _span_has_host_boundary(z[2])
+                        or _v4vish_near(nw, z[3]) or _span_is_show_contact(z[2])):
+                    break
+                if cs - z[1] <= 2.0 and _edge_sentence_is_produced(z[2]):
+                    cluster.insert(0, z)
+                    cs = z[0]
+                else:
+                    break
+            s, e = max(cluster[0][0], rs), min(cluster[-1][1], re)
+            # Don't pull the start back through a long unpunctuated
+            # show-talk prefix just because the cue shares a sentence
+            # (Tailscale mid-sentence splice at 132s in a 60–164s run-on).
+            if _span_has_open(cluster[0][2], extras=False):
+                cue_t = _opening_cue_time(words, cluster[0])
+                if cue_t - s > 8.0:
+                    s = max(s, cue_t - 8.0, rs)
+            if ep_end - e <= 30.0 and e < ep_end:
+                e = ep_end
+            # Music bed after the host sign-off (Science Vs post-roll).
+            # Include at most one tight (<=2s) preceding sentence of the
+            # same read, then snap back through a wordless >=5s gap.
+            # Do not walk a chain of speech (Athletic Verizon before Gemini).
+            if ((s >= ep_end - EDGE_MARGIN or e >= ep_end - 30.0)
+                    and not any(_span_has_open(z[2]) for z in cluster)):
+                t0 = s
+                prevs = [z for z in sents if z[1] <= t0 + 0.05]
+                if prevs and t0 - prevs[-1][1] <= 2.0 and not _span_has_host_boundary(prevs[-1][2]):
+                    t0 = prevs[-1][0]
+                    prevs = [z for z in sents if z[1] <= t0 + 0.05]
+                if prevs and t0 - prevs[-1][1] >= 5.0 and not any(
+                        prevs[-1][1] < w[0] < t0 for w in words):
+                    s = prevs[-1][1]
+            if e - s >= EDGE_MIN_AD_LEN - 0.6:
+                results.append((s, e, "edge-ad"))
+
+    # Merge overlaps
+    results.sort()
+    merged = []
+    for s, e, l in results:
+        if merged and s <= merged[-1][1] + 3:
+            ps, pe, pl = merged[-1]
+            merged[-1] = (ps, max(pe, e), pl)
+        else:
+            merged.append((s, e, l))
+    return merged
+
+
 def _method_cta(words, sponsors, silences, own_domains=None):
     """Method 'cta': Generic URL/promo-code CTA detection.
     Returns [(start, end, label)] independently."""
@@ -2946,8 +5197,43 @@ def _method_cta(words, sponsors, silences, own_domains=None):
         seg = _expand_segment(words, nw, silences, hits, brand)
         if seg is None:
             seg = _expand_tight_cluster(words, nw, silences, hits)
+        # Only look back from a closing URL when the same commercial
+        # corroborators used for auto-sponsors are present. Plain
+        # "go to donations.com" / meetup URLs are common in V4V
+        # content and must not become marked blocks.
+        if seg is None and not _v4vish_near(nw, url_idx) and _window_has_phrase(
+                nw, url_idx, _COMMERCIAL_NEAR, radius=25):
+            tail = _expand_url_tail(words, silences, url_idx)
+            if tail:
+                seg = tail
         if seg:
             results.append((seg[0], seg[1], brand))
+    # Bare spoken URL + mid-spot body language, no directional CTA
+    # ("that's why we built a new platform at bamboohr.com").
+    already = {l.lower() for _, _, l in results}
+    for brand, url_idx in find_bare_urls(nw, own_domains):
+        if (brand or "").lower() in already:
+            continue
+        if _v4vish_near(nw, url_idx):
+            continue
+        if not _window_has_phrase_alnum(nw, url_idx, _URL_BODY_CORROBORATORS, radius=25):
+            continue
+        brand_variants = {brand, brand.replace(" ", "")}
+        hits = find_mentions(nw, brand_variants)
+        url_t = words[url_idx][0]
+        hits = [h for h in hits if abs(words[h][0] - url_t) < 8 * 60]
+        if not hits:
+            hits = [url_idx]
+        seg = _expand_segment(words, nw, silences, hits, brand)
+        if seg is None:
+            seg = _expand_tight_cluster(words, nw, silences, hits)
+        if seg is None:
+            tail = _expand_url_tail(words, silences, url_idx)
+            if tail:
+                seg = tail
+        if seg:
+            results.append((seg[0], seg[1], brand))
+            already.add((brand or "").lower())
     return results
 
 
@@ -2969,31 +5255,81 @@ def _method_url(words, silences, own_domains=None):
     positions = find_bare_urls(nw, own_domains)
     if not positions:
         return []
+    sents = _sentence_spans(words, nw)
+    filtered = []
+    for brand, idx in positions:
+        t0 = words[idx][0]
+        contact = False
+        for z in sents:
+            if z[0] <= t0 <= z[1] and _span_is_show_contact(z[2]):
+                contact = True
+                break
+        if not contact and not _v4vish_near(nw, idx):
+            filtered.append((brand, idx))
+    positions = filtered
+    if not positions:
+        return []
     pauses = get_pauses(words, silences)
     # Group positions within 60s (a spot repeats its URL twice, and a
     # spelled-out URL yields fragment stems like 'filter' from
     # 'L-E-A-F filter .com' — the first brand in the group names it).
+    # Group by brand (or close stem). Mixing Dell + Granger + Apollo
+    # because their URLs fall within 60s glued a 2-minute preroll and
+    # the 45s lookback then started at t=0 (Athletic, DAI).
+    def _url_stem(b):
+        return re.sub(r"[^a-z0-9]", "", (b or "").lower())
+
     groups = []
     for brand, idx in positions:
         t = words[idx][0]
-        # Chained 60s gaps with no span cap let one extra URL push a
-        # group over the 180s segment limit and drop the whole group
-        # (M24). A group's segment is [first-45, last+10], so split
-        # when the new URL would make first-to-last > 125s.
-        if groups and t - groups[-1][-1][1] <= 60 and \
-                t - groups[-1][0][1] <= 125:
-            groups[-1].append((brand, t))
-        else:
+        # Group by brand stem (Dell / Granger / Apollo within 60s are
+        # separate spots). Chained 60s gaps with no span cap let one
+        # extra URL push a group over the 180s segment limit and drop
+        # the whole group (M24). A group's segment is [first-45,
+        # last+10], so split when the new URL would make
+        # first-to-last > 125s.
+        stem = _url_stem(brand)
+        placed = False
+        if groups:
+            prev_brand, prev_t = groups[-1][-1][0], groups[-1][-1][1]
+            same = stem == _url_stem(prev_brand) or (
+                stem and _url_stem(prev_brand)
+                and (stem in _url_stem(prev_brand) or _url_stem(prev_brand) in stem)
+            )
+            if same and t - prev_t <= 60 and t - groups[-1][0][1] <= 125:
+                groups[-1].append((brand, t))
+                placed = True
+        if not placed:
             groups.append([(brand, t)])
     results = []
+    prev_end = None
     for g in groups:
         brand = g[0][0]
         start, end = g[0][1] - 45.0, g[-1][1] + 10.0
+        # Do not look back through a previous other-brand URL group.
+        if prev_end is not None:
+            start = max(start, prev_end)
+        # If a long pause sits between the clamped start and the first
+        # URL, the pause is the produced-spot boundary (Dell ends, then
+        # Granger begins). Mid-ad short pauses are ignored by the 1.2s
+        # floor; a pause after an opening cue is kept only if it is
+        # also after prev_end.
+        first_url_t = g[0][1]
+        # Only clamp to a pre-URL pause when a previous other-brand
+        # group ended nearby (Dell then Granger). Mid-read stutters
+        # ("a, a, a" before fly .io) must not eat the 45s lookback.
+        late_pause = None
+        if prev_end is not None and first_url_t - prev_end <= 60.0:
+            for ps, pe in pauses:
+                if pe <= first_url_t - 1.0 and ps >= start and (pe - ps) >= 1.2:
+                    late_pause = pe
+            if late_pause is not None:
+                start = max(start, late_pause, prev_end)
         # Snap to speech, not to silence (M23): the start moves to
         # the silence END (pe) and the end to the silence START (ps),
         # as _expand_tight_cluster already does.
         for ps, pe in pauses:
-            if ps <= start < pe:
+            if ps <= start < pe and pe - ps <= SNAP_INSIDE_MAX_PAUSE:
                 # T2-N1: a raw edge strictly INSIDE a silence snaps to
                 # the speech side (the silence end), as the adjacent
                 # case below already does.
@@ -3003,7 +5339,7 @@ def _method_url(words, silences, own_domains=None):
                 start = pe
                 break
         for ps, pe in reversed(pauses):
-            if ps < end <= pe:
+            if ps < end <= pe and pe - ps <= SNAP_INSIDE_MAX_PAUSE:
                 # T2-N1: a raw edge strictly INSIDE a silence snaps to
                 # the speech side (the silence start).
                 end = ps
@@ -3012,9 +5348,11 @@ def _method_url(words, silences, own_domains=None):
                 end = ps
                 break
         start = max(0.0, start)
-        if not (20 <= end - start <= 180):
+        if not (EDGE_MIN_AD_LEN <= end - start <= 180):
+            prev_end = max(prev_end or 0.0, end)
             continue
         results.append((start, end, brand))
+        prev_end = end
     return results
 
 
@@ -3024,7 +5362,10 @@ def _method_brand(words, sponsors, silences):
     nw = norm_words(words)
     results = []
     for sp in sponsors:
-        hits = find_mentions(nw, sp["variants"])
+        variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "")
+        if not variants:
+            continue
+        hits = find_mentions(nw, variants)
         if not hits:
             continue
         seg = _expand_segment(words, nw, silences, hits, sp["label"])
@@ -3052,54 +5393,72 @@ def _method_brand_orphan(words, sponsors, silences):
     pauses = get_pauses(words, silences)
     results = []
     for sp in sponsors:
-        hits = find_mentions(nw, sp["variants"])
+        variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "")
+        if not variants:
+            continue
+        hits = find_mentions(nw, variants)
         if not hits:
             continue
         if _expand_segment(words, nw, silences, hits, sp["label"]):
             continue  # the full brand method already handles it
         times = sorted(words[i][0] for i in hits)
-        # Split into clusters at gaps > ORPHAN_GAP_MAX (M11) and keep
-        # only the DENSEST cluster (most mentions; ties -> earliest):
-        # a genuine read mentions the brand throughout, so it is the
-        # densest cluster and its window spans the whole read; far-apart
-        # mentions are separate reads / content and are ignored. One
-        # segment per sponsor — one segment per cluster (v2) turned
-        # every scattered content mention into its own block
-        # (SB FP 40 -> 59).
+        # Muse M11: split at gaps > ORPHAN_GAP_MAX and keep only the
+        # DENSEST cluster (most mentions; ties -> earliest): a genuine
+        # read mentions the brand throughout, so it is the densest
+        # cluster; far-apart mentions are separate reads / content and
+        # are ignored (one segment per cluster turned every scattered
+        # content mention into its own block, SB FP 40 -> 59). Grok's
+        # one-window-per-90s-group variant was A/B'd in the rebase
+        # (EVAL_LOG Experiment 15) and lost on BLAB and batch2 brands.
         clusters = [[times[0]]]
         for _t in times[1:]:
             if _t - clusters[-1][-1] > ORPHAN_GAP_MAX:
                 clusters.append([_t])
             else:
                 clusters[-1].append(_t)
-        _cl = max(clusters, key=lambda c: (len(c), -c[0]))
-        start, end = max(0.0, _cl[0] - 45.0), _cl[-1] + 45.0
-        # snap to nearby pauses, never into neighboring content
-        # Snap to speech (M23): start to the silence end, end to
-        # the silence start.
-        for ps, pe in pauses:
-            if ps <= start < pe:
-                # T2-N1: a raw edge strictly INSIDE a silence snaps to
-                # the speech side (the silence end).
-                start = pe
-                break
-            if ps >= start and ps - start <= 6.0:
-                start = pe
-                break
-        for ps, pe in reversed(pauses):
-            if ps < end <= pe:
-                # T2-N1: a raw edge strictly INSIDE a silence snaps to
-                # the speech side (the silence start).
-                end = ps
-                break
-            if pe <= end and end - pe <= 6.0:
-                end = ps
-                break
-        if not (MIN_AD_LEN <= end - start <= MAX_AD_LEN):
-            continue
-        results.append((start, end, f"brand-orphan:{sp['label']}"))
-        log(f"  brand-orphan '{sp['label']}': {start:.1f}s-{end:.1f}s "
-            f"({len(_cl)} mentions in cluster, no opening cue)")
+        clusters = [max(clusters, key=lambda c: (len(c), -c[0]))]
+        for _cl in clusters:
+            start, end = max(0.0, _cl[0] - 45.0), _cl[-1] + 45.0
+            # Prefer a long pause just before the first mention / just
+            # after the last one so a 45s pad does not swallow a
+            # neighboring produced spot (Athletic: Granger orphan 0-85
+            # covered Dell and Apollo). The 6s snap below is the fallback.
+            late_before = None
+            for ps, pe in pauses:
+                if pe <= _cl[0] - 0.3 and ps >= start and (pe - ps) >= 1.2:
+                    late_before = pe
+            if late_before is not None:
+                start = late_before
+            early_after = None
+            for ps, pe in pauses:
+                if ps >= _cl[-1] + 0.3 and pe <= end and (pe - ps) >= 1.2:
+                    early_after = ps
+                    break
+            if early_after is not None:
+                end = early_after
+            # Snap to speech (M23): start to the silence end, end to
+            # the silence start.
+            for ps, pe in pauses:
+                if ps <= start < pe and pe - ps <= SNAP_INSIDE_MAX_PAUSE:
+                    # T2-N1: a raw edge strictly INSIDE a silence snaps
+                    # to the speech side (the silence end).
+                    start = pe
+                    break
+                if ps >= start and ps - start <= 6.0:
+                    start = pe
+                    break
+            for ps, pe in reversed(pauses):
+                if ps < end <= pe and pe - ps <= SNAP_INSIDE_MAX_PAUSE:
+                    end = ps
+                    break
+                if pe <= end and end - pe <= 6.0:
+                    end = ps
+                    break
+            if not (MIN_AD_LEN <= end - start <= MAX_AD_LEN):
+                continue
+            results.append((start, end, f"brand-orphan:{sp['label']}"))
+            log(f"  brand-orphan '{sp['label']}': {start:.1f}s-{end:.1f}s "
+                f"({len(_cl)} mentions in cluster, no opening cue)")
     return results
 
 
@@ -3111,7 +5470,10 @@ def _method_cluster(words, sponsors, silences):
     nw = norm_words(words)
     results = []
     for sp in sponsors:
-        hits = find_mentions(nw, sp["variants"])
+        variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "")
+        if not variants:
+            continue
+        hits = find_mentions(nw, variants)
         if not hits:
             continue
         times = [words[h][0] for h in hits]
@@ -3611,7 +5973,8 @@ def find_url_positions(nw):
                     break
                 pw = nw[j].strip(".,")
                 if not re.fullmatch(r"[a-z0-9'-]+", pw) or pw in (
-                        "to", "at", "go", "visit", "our", "my", "the", "a"):
+                        "to", "at", "go", "visit", "our", "my", "the", "a",
+                        "or", "and", "vs", "for", "on"):
                     break
                 parts.append(pw)
             parts.reverse()
@@ -3622,9 +5985,49 @@ def find_url_positions(nw):
             if re.fullmatch(r"[a-z0-9'-]{2,}", pw) and pw not in (
                     "our", "my", "the", "website", "site"):
                 brand = pw
+        # Smashed spoken URLs ('xmondohaircom') are NOT recorded here.
+        # Bare-URL method FPs on short stems ('para', 'inter', 'oppo')
+        # shrank a true chapter block on ACZrZ9Bm-8I. Smash recovery
+        # lives in find_url_mentions, CTA-gated, with a longer stem.
         if brand and brand not in ("website", "site", "page"):
             url_at[i] = brand
     return url_at
+
+
+# TLDs safe to peel off a glued token. Short ones cause false stems
+# ("welcome" / "me", "audio" / "io").
+_SMASHED_TLDS = (
+    "tools", "online", "store", "cloud", "tech", "site",
+    "com", "net", "org", "app", "dev", "xyz",
+)
+_SMASHED_STOP = {
+    "intercom", "sitcom", "telecom", "dotcom", "satcom", "modcom",
+    "online", "store", "cloud", "tech", "site",
+}
+
+
+def _smashed_url_stem(tok):
+    """Brand stem if tok looks like 'brandcom' or 'branddotcom', else None."""
+    w = (tok or "").strip(".,!?;:").lower()
+    if not w or w in _SMASHED_STOP or "." in w:
+        return None
+    # "brand dotcom" sometimes arrives as one token
+    # Stem must be long enough that "paracom" / "intercom" leftovers
+    # cannot become a brand. Real smashed URLs are like xmondohaircom.
+    min_stem = 6
+    if w.endswith("dotcom") and len(w) - 6 >= min_stem:
+        stem = w[:-6]
+        if re.fullmatch(r"[a-z][a-z0-9'-]+", stem):
+            return stem
+    for tld in _SMASHED_TLDS:
+        if len(w) >= min_stem + len(tld) and w.endswith(tld):
+            stem = w[:-len(tld)]
+            if stem.endswith("dot") and len(stem) > 3:
+                stem = stem[:-3]
+            if (len(stem) >= min_stem and stem not in _SMASHED_STOP
+                    and re.fullmatch(r"[a-z][a-z0-9'-]+", stem)):
+                return stem
+    return None
 
 
 def find_bare_urls(nw, own_domains=None):
@@ -3636,6 +6039,1022 @@ def find_bare_urls(nw, own_domains=None):
     out = [(url_at[i], i) for i in sorted(url_at)]
     if own_domains:
         out = [(b, i) for b, i in out if b.replace(" ", "") not in own_domains]
+    return out
+
+
+
+# Brands discovered from the transcript itself, not show notes. "go to
+# donations.com" is not enough (V4V shows say that); a commercial
+# corroborator (slash-path, use code, sponsored, free trial, …) is
+# required, and V4V donation vocabulary nearby is a veto.
+_AUTO_SPONSOR_SKIP = {
+    "donation", "donations", "donate", "meetup", "meetups", "fountain",
+    "podcastindex", "boost", "boosts", "boostagram", "wallet", "patreon",
+    "discord", "instagram", "twitter", "facebook", "youtube", "spotify",
+    "subscribestar", "value4value", "v4v", "this", "that", "with", "from",
+    "code", "http", "https", "www", "support", "podcast",
+}
+_COMMERCIAL_NEAR = (
+    ("use", "code"), ("promo", "code"), ("coupon", "code"),
+    ("discount", "code"), ("free", "trial"), ("first", "month"),
+    ("percent", "off"), ("brought", "to", "you"), ("sponsored", "by"),
+    ("our", "sponsor"), ("get", "started"), ("learn", "more"),
+    ("slash",),
+    ("this", "message", "comes"),
+    ("messages", "from", "our", "sponsors"),
+    ("supporters", "include"),
+    ("thats", "why", "we", "built"),
+    ("that's", "why", "we", "built"),
+    ("that", "is", "why", "we", "built"),
+)
+# Mid-spot body language next to a spoken URL, used when there is no
+# directional CTA ("go to" / "visit"). Generic across genres.
+_URL_BODY_CORROBORATORS = (
+    ("thats", "why", "we", "built"),
+    ("that's", "why", "we", "built"),
+    ("that", "is", "why", "we", "built"),
+)
+_V4VISH_NEAR = (
+    "donation", "donations", "donate", "boostagram", "boostagrams",
+    "boost", "boosts", "sats", "satoshis", "sat", "patreon",
+    "value4value", "valueverse",
+)
+
+
+def _window_has_phrase(nw, i, phrases, radius=25):
+    lo = max(0, i - radius)
+    hi = min(len(nw), i + radius + 1)
+    for j in range(lo, hi):
+        for ph in phrases:
+            n = len(ph)
+            if j + n <= hi and tuple(nw[j:j + n]) == ph:
+                return True
+    return False
+
+
+def _alnum_tok(tok):
+    return re.sub(r"[^a-z0-9]", "", (tok or "").lower())
+
+
+def _window_has_phrase_alnum(nw, i, phrases, radius=25):
+    """Like _window_has_phrase, but ignores punctuation (thats == that's)."""
+    keys = [_alnum_tok(t) for t in nw]
+    lo = max(0, i - radius)
+    hi = min(len(keys), i + radius + 1)
+    for j in range(lo, hi):
+        for ph in phrases:
+            n = len(ph)
+            if j + n <= hi and keys[j:j + n] == [_alnum_tok(x) for x in ph]:
+                return True
+    return False
+
+
+def _phrase_hits(words, nw, phrases):
+    """Return (start, end, index) for every alnum phrase hit in nw."""
+    keys = [_alnum_tok(t) for t in nw]
+    out = []
+    for i in range(len(keys)):
+        for ph in phrases:
+            n = len(ph)
+            if i + n <= len(keys) and keys[i:i + n] == [_alnum_tok(x) for x in ph]:
+                out.append((words[i][0], words[i + n - 1][1], i))
+                break
+    return out
+
+
+def _v4vish_near(nw, i, radius=40):
+    lo = max(0, i - radius)
+    hi = min(len(nw), i + radius + 1)
+    span = nw[lo:hi]
+    if any(tok in _V4VISH_NEAR for tok in span):
+        return True
+    for j in range(len(span) - 2):
+        if tuple(span[j:j + 3]) in (("value", "for", "value"),
+                                    ("time", "talent", "treasure"),
+                                    ("executive", "producer"),
+                                    ("associate", "producer"),
+                                    ("no", "product", "placement"),
+                                    ("fighting", "for", "value"),
+                                    ("fightin", "for", "value")):
+            return True
+    for j in range(len(span) - 1):
+        if tuple(span[j:j + 2]) in (("no", "sponsors"), ("no", "ads"),
+                                    ("no", "advertisements")):
+            return True
+    return False
+
+
+
+def _method_wordless_gap(words, silences, mp3_path=None, duration=None):
+    """Weak vote: a non-silent stretch with no transcribed words.
+
+    Generic across genres. Produced DAI beds are often skipped mid-chunk
+    even when the audio is clearly speech or a music-and-voice bed.
+    This is corroboration only — never enough on its own (same rule as
+    reverb dry-island / voice). Cheap: word timestamps + silencedetect,
+    no extra model. After gap-fill most of these disappear; the vote
+    still covers residual gaps and transcripts we did not produce
+    (e.g. BLAB).
+    """
+    if not words:
+        return []
+    duration = float(duration) if duration else float(words[-1][1])
+    if silences:
+        duration = max(duration, max(e for _, e in silences))
+    if mp3_path and os.path.exists(mp3_path):
+        try:
+            duration = max(duration, probe_duration(mp3_path))
+        except Exception:
+            pass
+    raw = _iter_wordless_gaps(words, duration, min_gap=WORDLESS_VOTE_MIN_S)
+    out = []
+    for span in raw:
+        for s, e in _subtract_silences(span, silences):
+            dur = e - s
+            if not (WORDLESS_VOTE_MIN_S <= dur <= WORDLESS_VOTE_MAX_S):
+                continue
+            # Skip tiny leftover silence if silences were coarse: a
+            # fully-silent ffmpeg window already got subtracted. What
+            # remains is non-silent according to silencedetect.
+            out.append((s, e, "wordless-gap"))
+            log(f"  wordless-gap {s:.0f}s-{e:.0f}s ({dur:.0f}s)")
+    return out
+
+
+def discover_autosponsors(words, own_domains=None, existing=None):
+    """Sponsor dicts discovered from spoken URL + commercial CTA context.
+
+    Fed into brand / brand-orphan / cluster so detection can work when
+    show notes list no sponsors. Entries are tagged source='auto' so the
+    mention-span cap (written for description sponsors) does not shrink
+    a long read down to the closing URL.
+    """
+    nw = norm_words(words)
+    existing = existing or []
+    seen = {v for b in existing for v in b.get("variants", [])}
+    seen |= {b.get("label", "").lower() for b in existing}
+    out = []
+    for brand, idx in find_url_mentions(nw, own_domains):
+        stem = re.sub(r"[^a-z0-9]", "", (brand or "").lower())
+        if not stem or len(stem) < 4 or stem in _AUTO_SPONSOR_SKIP:
+            continue
+        if any(s in stem for s in ("meetup", "donation", "donate", "boostagram")):
+            continue
+        if stem in seen or brand.lower() in seen:
+            continue
+        if _v4vish_near(nw, idx):
+            continue
+        if not _window_has_phrase(nw, idx, _COMMERCIAL_NEAR, radius=25):
+            continue
+        variants = {brand.lower(), stem}
+        seen |= variants
+        out.append({"label": brand, "variants": variants, "source": "auto"})
+    # Bare spoken URL next to mid-spot body language ("that's why we
+    # built ... at bamboohr.com") has no directional CTA, so it never
+    # enters find_url_mentions. Still an auto-sponsor when the
+    # corroborator is present and V4V vocabulary is not.
+    for brand, idx in find_bare_urls(nw, own_domains):
+        stem = re.sub(r"[^a-z0-9]", "", (brand or "").lower())
+        if not stem or len(stem) < 4 or stem in _AUTO_SPONSOR_SKIP:
+            continue
+        if any(s in stem for s in ("meetup", "donation", "donate", "boostagram")):
+            continue
+        if stem in seen or brand.lower() in seen:
+            continue
+        if _v4vish_near(nw, idx):
+            continue
+        if not _window_has_phrase_alnum(nw, idx, _URL_BODY_CORROBORATORS, radius=25):
+            continue
+        variants = {brand.lower(), stem}
+        seen |= variants
+        out.append({"label": brand, "variants": variants, "source": "auto"})
+    return out
+
+
+def _expand_url_tail(words, silences, url_idx, lookback=75.0, lookahead=15.0):
+    """When a CTA/URL has no opening cue, treat the URL as a closing
+    anchor and look back (ads typically name the site at the end)."""
+    if not words or url_idx >= len(words):
+        return None
+    t = words[url_idx][0]
+    te = words[url_idx][1]
+    start = max(0.0, t - lookback)
+    end = te + lookahead
+    pauses = get_pauses(words, silences)
+    for ps, pe in pauses:
+        if start <= pe <= t - 20.0:
+            start = pe
+            break
+    for ps, pe in reversed(pauses):
+        if te <= ps <= end:
+            end = ps
+            break
+    if not (30.0 <= end - start <= 180.0):
+        return None
+    return start, end
+
+
+def _is_lexical_label(label):
+    lab = (label or "").lower()
+    return any(k in lab for k in ("cta", "url", "brand", "chapter", "cluster",
+                                  "underwrite", "edge"))
+
+
+def _brand_stem_from_label(label):
+    stem = re.sub(r"[^a-z0-9]", "", (label or "").split(":")[-1].lower())
+    return stem if len(stem) >= 4 else ""
+
+
+# Stems that are leftover URL/CTA fragments, not brand names.
+_GENERIC_STEMS = {
+    "words", "word", "thing", "things", "stuff", "today", "week",
+    "episode", "show", "podcast", "people", "please", "thanks",
+    "thank", "here", "there", "about", "slash", "link", "links",
+    "website", "site", "page", "offer", "offers",
+}
+
+# Single-token variants that match ordinary speech. Oracle brand names
+# from truncated DAI labels ("Made", "John") would otherwise mention-
+# match for minutes and grow start error into the hundreds of seconds.
+# Known popular-brand stems (indeed, factor, seed, aura, mint, …) are
+# re-allowed in _usable_variants.
+_COMMON_VARIANT_STEMS = {
+    "made", "make", "making", "makes", "john", "work", "works",
+    "working", "worker", "workers", "just", "like", "also", "from",
+    "with", "this", "that", "have", "been", "will", "your", "their",
+    "they", "them", "than", "then", "what", "when", "where", "which",
+    "while", "some", "more", "most", "many", "much", "very", "even",
+    "only", "back", "well", "good", "great", "best", "new", "old",
+    "year", "years", "time", "times", "day", "days", "way", "ways",
+    "part", "parts", "home", "house", "life", "live", "lives", "world",
+    "family", "children", "child", "school", "story", "stories",
+    "first", "last", "next", "into", "over", "under", "after",
+    "before", "because", "through", "around", "between", "without",
+    "another", "being", "doing", "those", "these", "each", "both",
+    "same", "such", "own", "too", "really", "actually", "always",
+    "never", "still", "going", "come", "came", "know", "think",
+    "want", "need", "look", "use", "used", "using", "get", "got",
+    "getting", "see", "seen", "say", "said", "went", "take", "took",
+    "give", "given", "help", "helps", "call", "called", "find",
+    "found", "keep", "kept", "tell", "told", "try", "trying", "start",
+    "started", "stop", "play", "talk", "talking", "listen", "listening",
+    "support", "supporting", "supported", "material", "security",
+    "one", "shield", "guard", "plan", "eats", "news", "notes", "media",
+    "official", "free", "shop", "today", "sports",
+    # common first names that show up as truncated oracle brands
+    "adam", "alex", "andy", "ann", "anna", "ben", "bill", "bob",
+    "brian", "chris", "dan", "daniel", "dave", "david", "emma",
+    "eric", "evan", "george", "greg", "jack", "james", "jane",
+    "jason", "jeff", "jim", "joe", "john", "josh", "justin", "kevin",
+    "kyle", "lisa", "mark", "mary", "matt", "mike", "nick", "paul",
+    "peter", "robert", "ryan", "sam", "sarah", "scott", "sean",
+    "steve", "tim", "tom", "tony", "tyler", "william",
+}
+
+_STRONG_COMMERCIAL_PHRASES = (
+    "use code", "promo code", "coupon code", "discount code",
+    "free trial", "sponsored by", "brought to you", "our sponsor",
+    "percent off", "learn more at", "this message comes",
+    "messages from our sponsors", "supporters include",
+    "for a limited time", "presented by",
+    "that's why we built", "thats why we built",
+)
+
+
+def _popular_variant_stems():
+    stems = set()
+    for pb in POPULAR_BRANDS:
+        stems.add(re.sub(r"[^a-z0-9]", "", (pb.get("label") or "").lower()))
+        for v in pb.get("variants") or []:
+            stems.add(re.sub(r"[^a-z0-9]", "", v.lower()))
+    return stems
+
+
+def _usable_variants(variants, label=""):
+    """Drop generic single-token stems unless they are a known brand."""
+    popular = _popular_variant_stems()
+    lab = re.sub(r"[^a-z0-9]", "", (label or "").split(":")[-1].lower())
+    out = set()
+    for v in variants or []:
+        v = (v or "").strip().lower()
+        if not v:
+            continue
+        if len(v.split()) >= 2:
+            out.add(v)
+            continue
+        stem = re.sub(r"[^a-z0-9]", "", v)
+        if not stem:
+            continue
+        if stem in popular or lab in popular:
+            out.add(v)
+            continue
+        if (stem in _COMMON_VARIANT_STEMS or stem in _GENERIC_STEMS
+                or stem in _AUTO_SPONSOR_SKIP):
+            continue
+        out.add(v)
+    return out
+
+
+def _window_has_strong_commercial(words, nw, t0, t1):
+    """Promo/underwriting language, not merely a spoken TLD or 'slash'."""
+    lo = 0
+    for i, w in enumerate(words):
+        if w[1] >= t0:
+            lo = i
+            break
+    hi = lo
+    for i, w in enumerate(words[lo:], lo):
+        if w[0] > t1:
+            break
+        hi = i + 1
+    span = " ".join(nw[lo:hi])
+    return any(p in span for p in _STRONG_COMMERCIAL_PHRASES)
+
+
+def _growth_brand_blocked(stem, label=""):
+    """Hard block: do not grow this fragment at all."""
+    raw = (label or "").split(":")[-1].lower().strip()
+    # Garbage auto-stems like "-words". Promo-code labels (code-youtube,
+    # code-itm20) are a soft block: they may still grow with the 60s
+    # cap, but the stem is not used as a brand (see
+    # `_growth_stem_is_generic`).
+    # Underwrite/edge blocks often carry a garbage stem ('-cookware',
+    # 'underwrite') but still need to grow out to the full break.
+    if "underwrite" in (label or "").lower() or (label or "").lower().startswith("edge"):
+        return False
+    if raw.startswith("-"):
+        return True
+    if not stem or stem in _AUTO_SPONSOR_SKIP or stem in _GENERIC_STEMS:
+        return True
+    return any(s in stem for s in ("meetup", "donation", "donate", "boostagram"))
+
+
+def _growth_stem_is_generic(stem, label=""):
+    """Promo-code stems: grow with the 60s cap, but don't treat 'codeyoutube' as a brand."""
+    raw = (label or "").split(":")[-1].lower().strip()
+    if raw.startswith("code-") or re.match(r"^code\d", raw):
+        return True
+    if stem and stem.startswith("code") and re.search(r"\d", stem):
+        return True
+    return False
+
+
+# Extra produced-spot openings that OPEN_CUES misses ("what's up nerds",
+# "I'm here with the CEO of Fly").
+_GROW_OPEN_EXTRA = (
+    "what's up", "whats up", "i'm here", "im here",
+    "co-founder", "co founder", "ceo of", "founder of",
+    # "this episode" alone is too loose ("when you brought up this
+    # episode to me" in regular show talk). Keep the specific
+    # sponsor-handoff wording, including "is also brought".
+    "this episode is also",
+)
+_GROW_YOU = {"you", "your", "you're", "youre", "you'll", "yours"}
+_GROW_MAX = 240.0
+# Backward/forward growth past this many seconds needs a strong stop
+# (opening cue, sign-off, or topic shift). Two non-ad-like sentences
+# or a mid-read brand mention is not enough to walk 2–4 minutes.
+_GROW_SOFT = 60.0
+
+
+def _sentence_spans(words, nw):
+    """Sentence-like spans: (start, end, tokens, first_idx)."""
+    out, cur = [], []
+    for i, w in enumerate(words):
+        cur.append(i)
+        endish = w[2].strip().rstrip("\"'").endswith((".", "!", "?"))
+        gap = (i + 1 < len(words) and words[i + 1][0] - w[1] >= 0.8)
+        if endish or gap:
+            toks = [nw[j] if j < len(nw) else "" for j in cur]
+            out.append((words[cur[0]][0], words[cur[-1]][1], toks, cur[0]))
+            cur = []
+    if cur:
+        toks = [nw[j] if j < len(nw) else "" for j in cur]
+        out.append((words[cur[0]][0], words[cur[-1]][1], toks, cur[0]))
+    return out
+
+
+def _bow(tokens):
+    bag = {}
+    for t in tokens:
+        if len(t) >= 3:
+            bag[t] = bag.get(t, 0) + 1
+    return bag
+
+
+def _cosine_bow(a, b):
+    if not a or not b:
+        return 0.0
+    num = sum(va * b.get(k, 0) for k, va in a.items())
+    da = sum(v * v for v in a.values()) ** 0.5
+    db = sum(v * v for v in b.values()) ** 0.5
+    if da == 0 or db == 0:
+        return 0.0
+    return num / (da * db)
+
+
+def _span_has_open(tokens, extras=True):
+    """True if this span contains an ad-opening cue.
+
+    Growth extras ('what's up', 'i'm here') are for walking a confirmed
+    fragment, not for seeding an episode-edge block (V4V theme songs
+    and roundtable intros were marked as prerolls).
+    """
+    win = " ".join(tokens)
+    if any(c in win for c in OPEN_CUES):
+        return True
+    if extras and any(c in win for c in _GROW_OPEN_EXTRA):
+        return True
+    return False
+
+
+def _opening_cue_time(words, z):
+    """Start time of the first opening cue in this sentence.
+
+    ASR transcripts often run many seconds without a period, so the
+    sentence that contains "brought to you by" may start well back in
+    show talk. Growing to the sentence start overshoots; growing to
+    the cue does not.
+    """
+    idx = z[3]
+    toks = z[2]
+    for j, _tok in enumerate(toks):
+        win = " ".join(toks[j:j + 8])
+        if any(c in win for c in OPEN_CUES) or any(c in win for c in _GROW_OPEN_EXTRA):
+            k = idx + j
+            if 0 <= k < len(words):
+                return words[k][0]
+            break
+    return z[0]
+
+
+def _span_has_shift(tokens):
+    """Topic-shift phrases with a word boundary, so 'ok back' does not
+    match 'look back' and 'back to the show' does not match 'go back
+    to the actual transcript' (that false hit split the Granola tail)."""
+    import re as _re
+    clean = [tok.strip('.,!?;:\'"').lower() for tok in tokens]
+    win = " ".join(clean)
+    for p in list(TOPIC_SHIFT_PHRASES) + list(RETURN_CUES):
+        for m in _re.finditer(r"(^|[^a-z])" + _re.escape(p) + r"([^a-z]|$)", win):
+            prefix = win[:m.start()].rstrip()
+            last = prefix.split(" ")[-1] if prefix else ""
+            if last in ("go", "going", "look", "looking", "come", "comes",
+                        "coming", "want", "wanted", "wanna"):
+                continue
+            return True
+    return False
+
+
+def _span_has_signoff(tokens):
+    if not tokens:
+        return False
+    win = " ".join(tokens)
+    if any(t.startswith("thank") for t in tokens) and (
+            "support" in tokens or "sponsor" in tokens
+            or "sponsoring" in win or "supported" in tokens):
+        return True
+    return False
+
+
+def _span_has_brand(tokens, brands):
+    return any(b and len(b) >= 4 and b in tokens for b in brands)
+
+
+def _span_has_commercial(tokens):
+    clean = [tok.strip(".,!?;:'\"") for tok in tokens]
+    for i, tok in enumerate(clean):
+        for ph in ADISH_PHRASES:
+            if tuple(clean[i:i + len(ph)]) == ph:
+                return True
+        raw = tokens[i] if i < len(tokens) else tok
+        if tok in ADISH_WORDS or tok == "slash":
+            return True
+        if any(s in (raw or "").lower() for s in ADISH_TLDS):
+            return True
+        if (tok in {s.lstrip(".") for s in ADISH_TLDS}
+                and i and clean[i - 1] == "dot"):
+            return True
+    return False
+
+
+
+def _underwrite_lookahead_ok(sents, current, max_look=3):
+    """True if underwriting/commercial language resumes in the next few sentences.
+
+    Lets founder-story or book-blurb sentences stay in the break when a
+    CTA or another 'this message comes from' is just ahead (Up First,
+    Radiolab 'now in paperback').
+    """
+    try:
+        idx = sents.index(current)
+    except ValueError:
+        return False
+    for z in sents[idx + 1:idx + 1 + max_look]:
+        if _span_has_host_boundary(z[2]) or _span_has_shift(z[2]):
+            return False
+        if (_span_has_open(z[2]) or _span_has_commercial(z[2])
+                or _span_has_signoff(z[2]) or _span_is_underwrite_body(z[2])):
+            return True
+    return False
+
+
+def _span_is_underwrite_body(tokens):
+    """Produced underwriting copy after 'this message comes from'.
+
+    Founder stories, 'learn more at', and 2nd-person sales are the
+    body of the spot but often have no CTA phrase, so the generic
+    ad-like check stops after two sentences and underwrite blocks
+    stay 16s long (Up First).
+    """
+    if not tokens:
+        return False
+    if _span_has_open(tokens) or _span_has_commercial(tokens) or _span_has_signoff(tokens):
+        return True
+    # Host teasers have a high you-rate ("stay with us", "start your day")
+    # and must not look like underwriting body, or backward growth walks
+    # into the previous news block (Up First 31–49).
+    _teaser_win = " ".join(tok.strip(".,!?;:") for tok in tokens)
+    if any(p in _teaser_win for p in (
+            "stay with us", "start your day", "after the break",
+            "more after this", "got news")):
+        return False
+    clean = [tok.strip('.,!?;:\'"') for tok in tokens]
+    win = " ".join(clean).replace(" -", "-").replace("- ", "-")
+    if any(p in win for p in (
+            "co-founder", "co founder", "founder of", "i founded",
+            "learn more", "more information", "terms apply",
+            "terms and conditions", "what's in your", "whats in your",
+            "now in paperback", "best-seller", "best seller",
+            "publishers of", "new york times best",
+            "invest your way")):
+        return True
+    # Do not use a bare 2nd-person rate: "if you have a mortgage"
+    # (Indicator) and "we want to hear from you" (Crime Junkie tip
+    # line) would keep growing into the show.
+    return False
+
+
+def _span_is_adlike(tokens, brands, frag_bow, bg_bow):
+    """True if this sentence still looks like the confirmed ad, not show talk.
+
+    Combines lexical sales language with a cheap bag-of-words comparison
+    to the fragment vs the episode's far-away (non-block) text. No
+    embedding model: ~0.3s for 20 hour-long episodes in the synth set.
+    """
+    if not tokens:
+        return False
+    if (_span_has_brand(tokens, brands) or _span_has_open(tokens)
+            or _span_has_commercial(tokens)):
+        return True
+    you = sum(1 for t in tokens if t in _GROW_YOU) / max(len(tokens), 1)
+    cf = _cosine_bow(_bow(tokens), frag_bow)
+    cb = _cosine_bow(_bow(tokens), bg_bow)
+    return cf >= cb + 0.08 and (you >= 0.08 or cf >= 0.15)
+
+
+def _background_bow(words, nw, blocks, pad=60.0):
+    avoid = [(b[0], b[1]) for b in blocks]
+    toks = []
+    for i, w in enumerate(words):
+        if any(s - pad <= w[0] <= e + pad for s, e in avoid):
+            continue
+        toks.append(nw[i] if i < len(nw) else "")
+    return _bow(toks)
+
+
+def _cap_growth(accepted, origin, side, saw_strong, soft=_GROW_SOFT):
+    """Keep a long walk only when a strong stop was seen.
+
+    `side` is 'back' (accepted starts before origin) or 'fwd'.
+    Without an opening cue (back), sign-off (fwd), or topic shift,
+    growth is clipped to `soft` seconds.
+    """
+    if not accepted:
+        return origin
+    if side == "back":
+        ns = min(z[0] for z in accepted)
+        if origin - ns <= soft or saw_strong:
+            return ns
+        kept = [z for z in accepted if origin - z[0] <= soft]
+        return min(z[0] for z in kept) if kept else origin
+    ne = max(z[1] for z in accepted)
+    if ne - origin <= soft or saw_strong:
+        return ne
+    kept = [z for z in accepted if z[1] - origin <= soft]
+    return max(z[1] for z in kept) if kept else origin
+
+
+
+_SPONSOR_OPEN_BY = (
+    "sponsored this episode by",
+    "sponsored this week by",
+    "this episode is sponsored by",
+    "this week is sponsored by",
+    "we are sponsored by",
+    "we're sponsored by",
+    "sponsored by",
+)
+
+
+def _brand_after_sponsored_by(tokens):
+    """Brand stems spoken after 'sponsored … by' in this span."""
+    clean = [tok.strip('.,!?;:\'"').lower() for tok in tokens]
+    win = " ".join(clean)
+    brands = set()
+    for cue in _SPONSOR_OPEN_BY:
+        idx = win.find(cue)
+        if idx < 0:
+            continue
+        rest = win[idx + len(cue):].strip().split()
+        for tok in rest[:3]:
+            stem = "".join(ch for ch in tok if ch.isalnum())
+            if len(stem) >= 4 and stem not in {
+                    "this", "that", "their", "them", "from", "with",
+                    "today", "week", "show", "episode"}:
+                brands.add(stem)
+        break
+    return brands
+
+
+def _fragment_has_sponsor_open(tokens):
+    win = " ".join(tok.strip('.,!?;:\'"').lower() for tok in tokens)
+    return any(p in win for p in _SPONSOR_OPEN_BY)
+
+
+def _host_read_lookahead_ok(sents, current, brands, max_look=6):
+    """True if a brand mention, cue, or CTA resumes shortly.
+
+    Host-read bodies after 'sponsored this episode by X' are anecdotal
+    and fail the generic ad-like check, but they keep naming X and end
+    on a URL (Claude preroll on synth-007).
+    """
+    try:
+        idx = sents.index(current)
+    except ValueError:
+        return False
+    for z in sents[idx + 1:idx + 1 + max_look]:
+        if _span_has_host_boundary(z[2]) or _span_has_shift(z[2]):
+            return False
+        if (_span_has_brand(z[2], brands) or _span_has_open(z[2])
+                or _span_has_commercial(z[2]) or _span_has_signoff(z[2])):
+            return True
+    return False
+
+
+def _grow_confirmed_fragments(words, nw, silences, blocks, max_grow=_GROW_MAX):
+    """Grow a confirmed cta/url/brand fragment out to the full read.
+
+    Walk sentence-by-sentence from the fragment while the text stays
+    ad-like, stopping at an opening cue, a sign-off, a topic shift back
+    to show content, V4V donation vocabulary, or `max_grow` seconds.
+    Growth past `_GROW_SOFT` (60s) is kept only when the walk hit an
+    opening cue (backward), a sign-off (forward), or a topic shift.
+    A walk with no opening, sign-off, or topic shift is clipped to `_GROW_SOFT` (60s); only a strong stop may exceed that.
+    """
+    if not blocks or not words:
+        return blocks
+    sents = _sentence_spans(words, nw)
+    bg_bow = _background_bow(words, nw, blocks)
+    grown = []
+    for s, e, l in blocks:
+        stem = _brand_stem_from_label(l)
+        if not _is_lexical_label(l) or _growth_brand_blocked(stem, l):
+            grown.append((s, e, l))
+            continue
+        brands = set()
+        if stem and not _growth_stem_is_generic(stem, l):
+            brands.add(stem)
+        frag_toks = [nw[i] if i < len(nw) else ""
+                     for i, w in enumerate(words) if s <= w[0] <= e]
+        frag_bow = _bow(frag_toks)
+        # A heatmap island often starts on the first body sentence
+        # just after 'sponsored this episode by X.' Include a short
+        # lookback so the opener still turns on host-read growth
+        # (synth-007 Claude: block started at 3.92s, opener ended 3.92s).
+        look_toks = [nw[i] if i < len(nw) else ""
+                     for i, w in enumerate(words) if s - 8.0 <= w[0] <= e]
+        brands |= _brand_after_sponsored_by(frag_toks)
+        brands |= _brand_after_sponsored_by(look_toks)
+        ns, ne = s, e
+        uw = "underwrite" in l.lower()
+        host_read = (_fragment_has_sponsor_open(frag_toks)
+                     or _fragment_has_sponsor_open(look_toks))
+        loose = uw or host_read
+        # Walk back
+        before = [z for z in sents if z[1] <= s + 0.05 and z[0] >= s - max_grow]
+        accepted, rejects, saw_stop = [], 0, False
+        saw_open, saw_shift = False, False
+        for z in reversed(before):
+            if (_span_has_shift(z[2]) or _span_has_host_boundary(z[2])
+                    or _v4vish_near(nw, z[3])):
+                saw_shift = _span_has_shift(z[2]) or _span_has_host_boundary(z[2])
+                saw_stop = True
+                break
+            is_ad = (_span_is_adlike(z[2], brands, frag_bow, bg_bow)
+                     or (uw and _span_is_underwrite_body(z[2]))
+                     or (host_read and _span_has_brand(z[2], brands)))
+            if is_ad:
+                if _span_has_open(z[2]):
+                    cue_t = _opening_cue_time(words, z)
+                    accepted.append((cue_t, z[1], z[2], z[3]))
+                    saw_open = True
+                    saw_stop = True
+                    break
+                accepted.append(z)
+                rejects = 0
+                if _span_has_brand(z[2], brands):
+                    saw_stop = True  # keep walking toward the first mention
+            else:
+                # Do not look ahead when walking backward: a teaser or
+                # later cue would pull show talk into the start.
+                rejects += 1
+                if rejects >= (4 if loose else 2):
+                    saw_stop = True
+                    break
+        if accepted:
+            ns = _cap_growth(accepted, s, "back", saw_open or saw_shift)
+            if saw_open or any(_fragment_has_sponsor_open(z[2]) for z in accepted):
+                host_read = True
+                loose = True
+                for z in accepted:
+                    brands |= _brand_after_sponsored_by(z[2])
+        # Walk forward. Stop at a sign-off (include it) or at a new
+        # opening cue after we have already left the fragment — that
+        # opening belongs to the next mid-roll, not this one.
+        after = [z for z in sents if z[0] >= e - 0.05 and z[1] <= e + max_grow]
+        accepted_f, rejects, saw_stop_f = [], 0, False
+        saw_signoff, saw_shift_f = False, False
+        for z in after:
+            if (_span_has_shift(z[2]) or _span_has_host_boundary(z[2])
+                    or _v4vish_near(nw, z[3])):
+                saw_shift_f = _span_has_shift(z[2]) or _span_has_host_boundary(z[2])
+                saw_stop_f = True
+                break
+            if accepted_f and _span_has_open(z[2]):
+                # A mid-roll "brought to you by Y" after we have left
+                # the fragment is the next ad. Chained underwriting
+                # cues ("this message comes from Capital One" after
+                # Made in Cookware) are the same break and must be
+                # kept (Up First 55–127).
+                win = " ".join(z[2])
+                if uw and any(c in win for c in UNDERWRITE_CUES):
+                    accepted_f.append(z)
+                    rejects = 0
+                    continue
+                saw_stop_f = True
+                break
+            is_ad = (_span_is_adlike(z[2], brands, frag_bow, bg_bow)
+                     or (uw and _span_is_underwrite_body(z[2]))
+                     or (host_read and _span_has_brand(z[2], brands)))
+            if is_ad:
+                accepted_f.append(z)
+                rejects = 0
+                if _span_has_signoff(z[2]):
+                    saw_signoff = True
+                    saw_stop_f = True
+                    break
+            else:
+                if ((uw and _underwrite_lookahead_ok(sents, z))
+                        or (host_read and _host_read_lookahead_ok(sents, z, brands))):
+                    accepted_f.append(z)
+                    continue
+                rejects += 1
+                if rejects >= (4 if loose else 2):
+                    saw_stop_f = True
+                    break
+        if accepted_f:
+            ne = _cap_growth(accepted_f, e, "fwd", saw_signoff or saw_shift_f)
+        if ne - ns > MAX_AD_LEN:
+            ne = ns + MAX_AD_LEN
+        if (ns, ne) != (s, e):
+            log(f"  grow '{l}': {s:.0f}s-{e:.0f}s -> {ns:.0f}s-{ne:.0f}s")
+        grown.append((ns, ne, l))
+    return grown
+
+
+def _gap_sentences(sents, pe, s):
+    return [z for z in sents if z[0] >= pe - 1 and z[1] <= s + 1]
+
+
+def _sent_is_sales(tokens, brands=None):
+    return (_span_has_commercial(tokens) or _span_has_open(tokens)
+            or _span_has_signoff(tokens)
+            or _span_has_brand(tokens, brands or set()))
+
+
+def _gap_has_content_boundary(sents, pe, s, brands=None):
+    """True if the gap is a return to the show between two separate ads.
+
+    A same-pod handoff ("thanks to X" immediately followed by "this
+    episode is also brought to you by Y") is not a content boundary.
+    A topic shift, a sign-off then a later opening with show talk in
+    between, or two or more consecutive non-sales sentences is.
+    """
+    gap_s = _gap_sentences(sents, pe, s)
+    if not gap_s:
+        return False
+    if any(_span_has_shift(z[2]) for z in gap_s):
+        return True
+    # Sign-off and a later opening with at least ~8s / a non-sales
+    # island between them: two mid-rolls, not one pod.
+    for i, z in enumerate(gap_s):
+        if not _span_has_signoff(z[2]):
+            continue
+        for j in range(i + 1, len(gap_s)):
+            z2 = gap_s[j]
+            if not _span_has_open(z2[2]):
+                continue
+            mid = gap_s[i + 1:j]
+            # A long same-pod second read ("thanks to X" then 80s of
+            # Y's opening and body) is not a content boundary; only a
+            # non-sales island between the two ads is.
+            island = sum(1 for m in mid if not _sent_is_sales(m[2], brands))
+            if island >= 2:
+                return True
+    # Interview-style mid-reads have long stretches of non-sales talk
+    # (the second brand's body). Those must not count as a return to
+    # the show; a topic shift / return cue is the reliable signal,
+    # already handled above. A sign-off then a later opening with a
+    # non-sales island between them is also handled above.
+    return False
+
+
+def _gap_is_adlike(words, nw, sents, bg_bow, pe, s, brands):
+    if _gap_has_content_boundary(sents, pe, s, brands):
+        return False
+    gap_s = _gap_sentences(sents, pe, s)
+    if not gap_s:
+        return False
+    # A trailing opening (or leading sign-off) belongs to the two ads,
+    # not the gap. Including the next ad's "brought to you by" made a
+    # 157s return-to-show look like a pod.
+    inner = list(gap_s)
+    while inner and _span_has_signoff(inner[0][2]):
+        inner = inner[1:]
+    while inner and _span_has_open(inner[-1][2]):
+        inner = inner[:-1]
+    if not inner:
+        # Tight handoff: sign-off immediately followed by an opening.
+        # An opening alone is the start of the next ad, not a merge reason.
+        return any(_span_has_signoff(z[2]) for z in gap_s) and any(
+            _span_has_open(z[2]) for z in gap_s)
+    toks = [t for z in inner for t in z[2]]
+    if _span_has_commercial(toks) or _span_has_brand(toks, brands) or _span_has_open(toks):
+        return True
+    if any(_v4vish_near(nw, z[3]) for z in inner):
+        return False
+    frag_toks = [nw[i] if i < len(nw) else ""
+                 for i, w in enumerate(words) if pe - 40 <= w[0] <= pe]
+    fb = _bow(frag_toks)
+    ok = sum(1 for z in inner if _span_is_adlike(z[2], brands, fb, bg_bow))
+    return ok >= 0.5 * len(inner)
+
+
+def _merge_lexical_pods(blocks, max_gap=90.0, words=None, nw=None, soft_gap=180.0):
+    """Join nearby cta/url/brand blocks (multi-sponsor mid-roll pods).
+
+    Voice/reverb/duplicate-only blocks are left alone so dry-island
+    false hits do not get glued into a huge marked region. Gaps longer
+    than `max_gap` (up to `soft_gap`) merge only when the in-between
+    text still looks like ad language. A sign-off / opening pair with
+    show content (or a topic shift) in between is not merged.
+    """
+    if not blocks:
+        return blocks
+    blocks = sorted(blocks, key=lambda b: (b[0], b[1]))
+    sents = _sentence_spans(words, nw) if words is not None and nw is not None else []
+    bg_bow = _background_bow(words, nw, blocks) if sents else {}
+    out = [blocks[0]]
+    for b in blocks[1:]:
+        s, e, l = b[0], b[1], b[2]
+        ps, pe, pl = out[-1][0], out[-1][1], out[-1][2]
+        gap = s - pe
+        can = (_is_lexical_label(pl) and _is_lexical_label(l)
+               and (e - ps) <= MAX_AD_LEN)
+        brands = set()
+        for lab in (pl, l):
+            st = _brand_stem_from_label(lab)
+            if st and not _growth_brand_blocked(st, lab) and not _growth_stem_is_generic(st, lab):
+                brands.add(st)
+        merge = False
+        if can and gap <= max_gap:
+            if sents and _gap_has_content_boundary(sents, pe, s, brands):
+                merge = False
+            elif sents and gap > 2.0:
+                # Even short gaps must look like a pod handoff, not a
+                # split we just made (a 4s gap after peeling an
+                # over-grown start off the next ad). Touching / 2s
+                # gaps still join.
+                merge = _gap_is_adlike(words, nw, sents, bg_bow, pe, s, brands)
+                # Mid-roll brand-change handoff (Acorns then Chime,
+                # ~5s, no full sentence in the gap): _gap_is_adlike is
+                # False on an empty gap, but this is still one pod.
+                # Do not use this at episode edges, where we just
+                # split back-to-back produced spots (Dell | Apollo).
+                if (not merge and gap <= 8.0 and words
+                        and not (ps <= EDGE_MARGIN or e >= words[-1][1] - EDGE_MARGIN)):
+                    merge = not _gap_has_content_boundary(sents, pe, s, brands)
+            else:
+                merge = True
+        elif can and sents and 0 < gap <= soft_gap:
+            merge = _gap_is_adlike(words, nw, sents, bg_bow, pe, s, brands)
+        if merge:
+            out[-1] = (ps, max(pe, e), pl)
+        else:
+            out.append(b)
+    return out
+
+
+def _split_glued_midrolls(words, nw, blocks, min_part=30.0):
+    """Split a block that covers two ads with a return to the show in between.
+
+    Looks for a topic shift, or a sign-off followed later by a new
+    opening cue with show talk in between. Immediate pod handoffs
+    ("thanks to X. This episode is also brought to you by Y") stay one
+    block. Each half must be at least `min_part` seconds.
+    """
+    if not blocks or not words:
+        return blocks
+    sents = _sentence_spans(words, nw)
+    out = []
+    for s, e, l in blocks:
+        if not _is_lexical_label(l) or (e - s) < 50.0:
+            out.append((s, e, l))
+            continue
+        inner = [z for z in sents if z[0] >= s - 0.05 and z[1] <= e + 0.05]
+        split_at = None
+        for i, z in enumerate(inner):
+            if z[0] < s + 2 or z[1] > e - 2:
+                continue
+            if not _span_has_shift(z[2]):
+                continue
+            prev_end = inner[i - 1][1] if i else z[0]
+            next_start = inner[i + 1][0] if i + 1 < len(inner) else z[1]
+            for z2 in inner[i + 1:]:
+                if _span_has_open(z2[2]):
+                    next_start = z2[0]
+                    break
+                if _span_has_commercial(z2[2]) or _span_has_signoff(z2[2]):
+                    next_start = z2[0]
+                    break
+            split_at = (prev_end, next_start)
+            break
+        if split_at is None:
+            for i, z in enumerate(inner):
+                if z[0] < s + 2 or not _span_has_signoff(z[2]):
+                    continue
+                for z2 in inner[i + 1:]:
+                    if not _span_has_open(z2[2]):
+                        continue
+                    mid = [m for m in inner if z[1] <= m[0] and m[1] <= z2[0]]
+                    island = sum(
+                        1 for m in mid
+                        if not (_span_has_commercial(m[2]) or _span_has_open(m[2])
+                                or _span_has_signoff(m[2])))
+                    # Require a real show-talk island, not just elapsed
+                    # time — multi-brand pods have a sign-off then a
+                    # long second read with no return to the show.
+                    if island >= 2:
+                        split_at = (z[1], z2[0])
+                        break
+                if split_at:
+                    break
+        # Back-to-back produced spots at episode edges: a new opening
+        # cue after a pause, not an "also brought to you by" same-pod
+        # handoff. Athletic preroll was Dell + Granger + "this episode
+        # is brought to you by Apollo" as one 0–86s block. Mid-roll
+        # multi-brand pods (Science Vs Tremfya+Petivity, Crime Junkie
+        # Acorns+Chime) must stay one block — splitting them dropped
+        # coverage under 50% of the GT span.
+        ep_end = words[-1][1] if words else e
+        at_edge = s <= EDGE_MARGIN or e >= ep_end - EDGE_MARGIN
+        if split_at is None and at_edge and (e - s) >= 50.0:
+            for i, z in enumerate(inner):
+                if z[0] < s + 12 or z[1] > e - 12:
+                    continue
+                if not _span_has_open(z[2]):
+                    continue
+                win = " ".join(z[2])
+                if "also brought" in win or "episode is also" in win:
+                    continue
+                prev_end = inner[i - 1][1] if i else s
+                gap = z[0] - prev_end
+                if gap < 1.2:
+                    continue
+                cue_t = _opening_cue_time(words, z)
+                if cue_t - s >= min(min_part, 15.0) and e - cue_t >= min(min_part, 15.0):
+                    split_at = (prev_end, cue_t)
+                    break
+        if (split_at and split_at[1] >= split_at[0]
+                and split_at[0] - s >= min(min_part, 15.0)
+                and e - split_at[1] >= min(min_part, 15.0)):
+            log(f"  split glued mid-rolls '{l}': {s:.0f}s-{e:.0f}s -> "
+                f"{s:.0f}s-{split_at[0]:.0f}s + {split_at[1]:.0f}s-{e:.0f}s")
+            out.append((s, split_at[0], l))
+            out.append((split_at[1], e, l))
+        else:
+            out.append((s, e, l))
     return out
 
 
@@ -3670,6 +7089,17 @@ def find_url_mentions(nw, own_domains=None):
                 for j in range(i + n, min(i + n + 15, L)):
                     if j in url_at:
                         out.append((url_at[j], j))
+                        break
+                break
+    # Smashed spoken URLs next to a CTA ('go to xmondohaircom').
+    for i in range(L):
+        for phrase in cta_phrases:
+            n = len(phrase)
+            if i + n < L and tuple(nw[i:i + n]) == phrase:
+                for j in range(i + n, min(i + n + 15, L)):
+                    smashed = _smashed_url_stem(nw[j])
+                    if smashed:
+                        out.append((smashed, j))
                         break
                 break
     # Toll-free phone numbers are standalone CTAs like URLs (Unsubscribe
@@ -6206,6 +9636,7 @@ def main():
             except Exception as exc:
                 _record_process_crash(state, guid, item["title"])
                 log(f"FAILED retry on {item['title']}: {exc!r}")
+                log(traceback.format_exc())
     new_items = [it for it in reversed(items)
                  if it["guid"] and it["guid"] not in state["processed"]
                  and it["audio_url"]
@@ -6230,6 +9661,7 @@ def main():
         except Exception as exc:
             _record_process_crash(state, item["guid"], item["title"])
             log(f"FAILED on {item['title']}: {exc!r}")
+            log(traceback.format_exc())
             # leave unprocessed so a later run retries (up to the cap)
     # M26 (2026-11-19): the feed is regenerated on EVERY run, not
     # only when a new episode was processed -- a failed feed write
