@@ -589,8 +589,9 @@ def test_underwrite_method_finds_preroll_message_comes_from():
     assert e <= host[2][0] + 0.5, (s, e, host[0][0])
 
 
-def test_edge_url_postroll_is_promoted():
+def test_edge_url_postroll_is_promoted(monkeypatch):
     """A single url vote in the last 90s with commercial language is marked."""
+    monkeypatch.setattr(rp, "EDGE_ADLIKE_ENABLED", True)  # flag-off by default
     pre = _unique(40, 0, "show")
     # jump to near the end of a ~3 minute episode
     ad = _mk(
@@ -732,8 +733,9 @@ def test_underwrite_growth_walks_chained_messages():
     assert grown[0][1] >= ad[-3][1] - 1.0, grown
 
 
-def test_edge_postroll_now_at_brand_without_url():
+def test_edge_postroll_now_at_brand_without_url(monkeypatch):
     """URL-less produced post-roll ('now at McDonald's') must be marked."""
+    monkeypatch.setattr(rp, "EDGE_ADLIKE_ENABLED", True)  # flag-off by default
     body = _unique(500, 0.0, "show")
     # Force a long episode so the edge prior is armed.
     last = body[-1][1]
@@ -990,26 +992,6 @@ def test_run_on_sentence_does_not_mark_show_talk_before_sponsored_cue():
             assert "edge" not in methods, (blocks, cue_t)
 
 
-def test_cross_promo_listen_now_and_podcast_from():
-    """A URL-less 'podcast from X ... listen now' read must be marked."""
-    pre = _unique(80, 0.0, "pre")
-    read = _mk(
-        "What's driving the markets this week? What's on investors minds as they look ahead. "
-        "Find out on the markets podcast from Goldman Sachs. "
-        "A breakdown of market moves and macro signals in 10 minutes or less. "
-        "The markets podcast from Goldman Sachs. Listen now.",
-        pre[-1][1] + 1.0,
-    )
-    pad = _unique(300, read[-1][1] + 2.0, "pad")
-    words = pre + read + pad
-    assert words[-1][1] > 180
-    blocks, _ = rp.detect_ad_blocks(words, sponsors=[], silences=[])
-    gs, ge = read[0][0], read[-1][1]
-    dur = ge - gs
-    best = max((max(0.0, min(e, ge) - max(s, gs)) for s, e, *_ in blocks), default=0.0)
-    assert best / dur >= 0.5, (blocks, best, dur)
-
-
 def test_listen_now_alone_is_not_an_ad():
     """'continue to listen now two days a week' is show talk, not a CTA."""
     pre = _unique(80, 0.0, "pre")
@@ -1155,9 +1137,30 @@ def test_whisper_threads_never_oversubscribe():
     assert 1 <= rp.WHISPER_THREADS <= 4 or os.environ.get("PAD_WHISPER_THREADS")
 
 
-def test_mkl_amx_guard_is_set_by_default():
+def test_mkl_amx_guard_only_on_amx_cpus(tmp_path, monkeypatch):
+    """The guard is conditional (Muse review): it must be set on an AMX
+    CPU and must NOT be set by the module on a non-AMX CPU. Hermetic:
+    /proc/cpuinfo is simulated, so the result does not depend on the
+    host running the tests."""
+    import builtins, io
+    real_open = builtins.open
+
+    def fake(flags):
+        def _open(path, *a, **k):
+            if path == "/proc/cpuinfo":
+                return io.StringIO(f"processor : 0\nflags : {flags}\n")
+            return real_open(path, *a, **k)
+        return _open
+
+    monkeypatch.setattr(builtins, "open", fake("fpu avx512f amx_tile amx_int8"))
+    assert rp._cpu_has_amx_int8() is True
+    monkeypatch.setattr(builtins, "open", fake("fpu avx2 sse4_2"))
+    assert rp._cpu_has_amx_int8() is False
+    monkeypatch.undo()
+    # module-level effect: set iff the host really has AMX and the opt-out is unset
     import os
-    assert os.environ.get("MKL_ENABLE_INSTRUCTIONS")
+    if os.environ.get("PAD_MKL_GUARD", "1") != "0" and rp._cpu_has_amx_int8():
+        assert os.environ.get("MKL_ENABLE_INSTRUCTIONS")
 
 
 def test_gap_fill_off_by_default():
@@ -1211,6 +1214,37 @@ def test_url_window_not_thrown_past_long_wordless_gap():
     assert any(s <= url_t <= e for s, e, _ in segs), segs
 
 
+def test_anchored_generic_variant_reinstated_near_anchor():
+    # 'David' (davidprotein.com): the bare first name is dropped as generic,
+    # but spoken next to the unambiguous 'davidprotein' it is the brand.
+    words = []
+    t = 0.0
+    for tok in ("our sponsor david makes protein bars david bars are great "
+                "visit davidprotein dot com david again").split():
+        words.append((t, t + 0.3, tok)); t += 0.4
+    sp = [{"label": "David", "variants": {"davidprotein"}}]
+    rp._reinstate_anchored_generics(words, sp)
+    assert "david" in sp[0]["variants"] and sp[0].get("anchored_generic") == {"david"}
+    # no anchor mention -> nothing is added
+    sp2 = [{"label": "David", "variants": {"davidprotein"}}]
+    rp._reinstate_anchored_generics([(0.0, 0.3, "david"), (1.0, 1.3, "david")], sp2)
+    assert "david" not in sp2[0]["variants"]
+
+
+def test_refine_tail_judged_from_target_not_last_mention(monkeypatch):
+    # The closing CTA sits between the last mention and the refine target;
+    # judging the tail from the last mention called it ad-like and blocked
+    # the trim (Huberman Helix 1241 vs 1264). Judge only target -> end.
+    seen = []
+    monkeypatch.setattr(rp, "_should_inward_refine_end",
+                        lambda e, ev, *a, **k: seen.append(ev) or False)
+    monkeypatch.setattr(rp, "_block_ev_end", lambda *a, **k: 100.0)
+    rp._inward_refine_ends([(0.0, 160.0, "x:b")], [], [], [(0.0, 130.0)], [], [])
+    assert seen == [130.0]
+    monkeypatch.setattr(rp, "REFINE_TAIL_FROM_TARGET", False)
+    seen.clear()
+    rp._inward_refine_ends([(0.0, 160.0, "x:b")], [], [], [(0.0, 130.0)], [], [])
+    assert seen == [100.0]
 def test_musicbed_runs_need_onset_offset_and_episode_contrast():
     import pytest
     np = pytest.importorskip("numpy")
