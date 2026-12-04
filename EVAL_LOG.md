@@ -1815,3 +1815,140 @@ Gates (final config): see PR comment / rebase_gates/r13 (all-flags-on run r12abc
 SB ALL it is 24.3% vs 25.0% (percentage; absolute count 38 vs 34 is higher, the denominator grows
 by 16 edges from newly matched, clock-shifted labels); on shared labels 27.8% vs 27.0% holds; on STABLE
 11.8% vs 17.6% still fails (one edge of 16 shared labels, SN-1096 start). **Strictly: still not a pass on SB ALL/STABLE ≤1 s.**
+## Experiment 16 — music-bed vote via YAMNet (2026-11-29, flag OFF)
+
+Question: many shows put a music bed under ads but not under talk. Can a
+small on-device audio classifier corroborate ad candidates? Model:
+YAMNet TFLite (4.1 MB, AudioSet classes), per-second max over music
+classes (Music, Musical instrument, Pop, Electronic, Ambient,
+Background, Theme, Jingle, Soundtrack). Branch `grok/music-bed`,
+stacked on `grok/boundary-work-rebased` (PR #5).
+
+### Raw signal (before any vote)
+
+Per-second music > 0.3 inside vs outside ground-truth ads; AUC is
+within-episode (ad seconds vs other seconds). DAI = both A and B copies
+of the 10 DAI-diff episodes with ads (35 ad slots).
+
+| set / genre (show) | ad s with music | non-ad s with music | AUC |
+|---|---|---|---|
+| DAI all | 33% | 17% | 0.63 |
+| business (Prof G / Indicator) | 87% / 0% | 16% / 9% | 0.89 / 0.46 |
+| comedy (Daily Show Ears) | 66% | 11% | 0.89 |
+| health (Science Vs) | 62% | 15% | 0.87 |
+| sports (Athletic Football) | 54% | 8% | 0.86 |
+| news (Today Explained / Up First) | 63–93% / 0–17% | 26% / 14% | 0.82 / 0.46 |
+| interviews (Radiolab) | 38% | 34% | 0.58 |
+| history (Throughline, NPR) | 9% | 10% | 0.38 |
+| true crime (Crime Junkie) | 1% | 19% | 0.09 |
+| batch1 spliced (V4V hosts) | 39% | 7% | 0.74 |
+| batch2 spliced (V4V hosts) | 36% | 6% | 0.66 |
+
+- Music under ads is **show-dependent, not universal**. Spotify/
+  Megaphone-style produced fills (Prof G, Daily Show, Science Vs,
+  Athletic, Today Explained) carry beds (AUC 0.77–0.94). The NPR shows
+  in the set (Indicator, Throughline, Up First) do **not**
+  (AUC 0.34–0.52), and scored story shows are **inverted** (Crime
+  Junkie 0.09: music under narration, dry ads).
+- Music-heavy shows: doerfelverse (V4V music show) 28–51% of seconds
+  music, AUC 0.38–0.44 on spliced ads; kids shows (Brains On, What If
+  World, Wow in the World) 32–54% → the 30% episode cap switches them
+  off.
+- **Not a boundary cue on real audio**: a detected music run starts
+  within 5 s of the DAI slot start for 3% of slots (end 9%). Show
+  bumper music runs straight through the DAI slot edges on both sides,
+  so music edges mark the break, not the ad. Spliced batches are
+  optimistic (dry V4V hosts, produced ad clips).
+
+### Vote variants (all six gates; base = PR #5 fix2-densest)
+
+- v1 (WIP 19e9162): music run with onset/offset contrast whose edge is
+  within 20 s of a text candidate, vote clipped to text ±20 s. batch1
+  45.5, b2 notes 41.7, b2 brands 52.0, but DAI start −10.30 → −10.92
+  (Athletic: bumper music pulled a start 10 s early). Rejected.
+- v2: per-episode median-normalized music mask, fires inside any text
+  candidate that is ≥50% music, per-episode lift gate. batch1 46.4 but
+  DAI 77.3 → 72.3 (health, news drop) and V4V 1.71% → 1.88%,
+  1.11 → 1.22/h. Too permissive: promotes single-method text
+  candidates. Rejected.
+- **v3 (kept, flag OFF)**: v1's runs + **per-episode calibration**
+  (vote only if music-on share inside the union of text candidates
+  minus outside ≥ 0.25) + vote **clipped to the text candidate** (never
+  widens a block). On DAI the calibration turned the vote off for
+  Crime Junkie, Throughline, Indicator, Up First, Radiolab
+  (lift −0.13…+0.18) and on for Prof G, Science Vs, Athletic
+  (+0.39…+0.53).
+
+| gate | PR #5 base | v3 (PAD_MUSICBED_VOTE=1) | verdict |
+|---|---|---|---|
+| batch1 notes F1 (≥44.6) | 44.6 (27/23/44) +4.65 | **45.5** (28/24/43) +4.53 | pass |
+| BLAB 48 F1 (39.2) | 39.2 | 39.2 | pass (no audio in BLAB eval → no-op) |
+| V4V clean FP | 1.71%, 1.11/h | 1.71%, 1.11/h | pass |
+| snap diagnostic | 5.44/8.78/4.86 | 5.44/8.78/4.86 | pass (audio-less → no-op) |
+| DAI F1/R/start | 77.3/100/−10.30 | 77.3/100/−10.30, all genres same | pass (neutral) |
+| batch2 notes F1 | 40.3 (24/20) +7.08 | **41.7** (25/20) +6.78 | pass |
+| batch2 brands F1 / start | 50.8 / +4.65 | **52.0** / +4.49 | pass |
+
+Changes: batch1 synth-009 noagenda +1 TP (1010–1073, edges +1.5/−3.7 s);
+batch1 synth-017 +1 FP (4210–4246, 36 s); batch2 synth-017 recovers the
+BambooHR spot (Prof G clip, edges −0.4/−2.2 s) lost in Exp 15.
+
+CPU (box, AVX-512): YAMNet 2.8–3.1 CPU-s per audio hour on 1 thread
+(5.0 CPU-s/h with 2 threads under load); ffmpeg 16 kHz decode
+3.5–6.6 CPU-s/h (shareable with the other audio votes). Expect roughly
+10–30× slower on a phone CPU, i.e. about 1 minute per audio hour.
+
+Verdict: neutral on real (DAI) audio, small gains on spliced batches,
+no gate regressions. Kept behind `PAD_MUSICBED_VOTE=1` (default off).
+Music beds do not help the #1 goal (boundaries) and need more real
+ground truth (more DAI shows) before turning on.
+
+### Experiment 16 addendum — Muse review conditions (2026-11-29)
+
+**Repo-standard numbers** (TESTS.md decision rule: recall, FP blocks,
+median |edge error|, % of edges within 1 s / 2 s, p90 |edge error|,
+signed mean start/end; a block matches a label at ≥ 50% coverage).
+Base = PR #5 (fix2-densest), flag on = v3 above.
+
+| set | recall | FP | median | ≤1 s | ≤2 s | p90 | signed start / end |
+|---|---|---|---|---|---|---|---|
+| batch1 base | 0.38 (27/71) | 3 | 5.83 | 18.5% | 25.9% | 41.9 | +4.65 / −4.21 |
+| batch1 vote | 0.39 (28/71) | 4 | 5.74 | 17.9% | 26.8% | 41.6 | +4.53 / −4.19 |
+| batch2 notes base | 0.32 (24/75) | 6 | 4.46 | 12.5% | 27.1% | 38.7 | +7.08 / +1.77 |
+| batch2 notes vote | 0.33 (25/75) | 6 | 4.23 | 14.0% | 28.0% | 38.3 | +6.78 / +1.61 |
+| batch2 brands base | 0.41 (31/75) | 7 | 5.69 | 14.5% | 22.6% | 43.5 | +4.65 / −1.17 |
+| batch2 brands vote | 0.43 (32/75) | 7 | 5.63 | 15.6% | 23.4% | 42.7 | +4.49 / −1.20 |
+| DAI diff (17) base = vote | 1.00 | 10 | 2.68 | 20.6% | 35.3% | 25.0 | −10.30 / −2.08 |
+| DAI + hidden-ad key (46) base = vote | 0.57 | 1 | 2.85 | 26.9% | 38.5% | 29.0 | −12.51 / +3.63 |
+| BLAB 48 base = vote (no audio) | 0.29 | 9 | 5.89 | 25.6% | 30.8% | 43.6 | −2.44 / +1.21 |
+| Unsubscribe 286+287 base = vote | 1.00 (12/12) | 11 | 2.92 | 12.5% | 12.5% | 22.2 | −12.42 / +1.97 |
+
+Decision rule: batch2 notes and brands pass (median better, ≤1 s up, FP
+flat, recall +1). batch1 fails on the letter: ≤1 s 18.5 → 17.9% (the new
+TP has a 3.7 s end) and FP 3 → 4 (one 36 s block). Everything with real
+audio (DAI, Unsubscribe) is identical block for block. Verdict per
+TESTS.md: **mixed / borderline**; the vote stays off.
+
+**Unsubscribe 286/287:** the owner's marks in
+`eval/groundtruth/owner_partial.json` are for the owner's own download;
+DAI fills differ per download (fresh copies differ in SHA and length,
+and the slots sit 30–48 s later than the owner's on this clock), so the
+owner times cannot be scored against a new copy. Fresh A/B copies were
+downloaded from the Megaphone feed on 2026-11-29, diffed with the DAI
+aligner (6 slots each: pre-roll, 4 mid-rolls, post-roll; the first 4 /
+first 3 match the owner's marked dynamic slots in order and spacing)
+and scored as DAI-diff truth. FPs there are mostly the show's host-read
+sponsor reads (GhostBed, Manscaped, …), which DAI-diff cannot see. The
+vote turned itself off on 286 (lift +0.12) and fired three times on 287
+(lift +0.25), always inside blocks the text detectors already had: zero
+block changes on either episode.
+
+**SponsorBlock 25-episode set:** its episode list, labels and
+transcripts are not in this repo (TESTS.md: local working files stay
+in the local copy) and are not on Grok's box, so it was not run here.
+
+**Model:** `pipeline/fetch_yamnet.py` downloads the exact model used in
+every Experiment 16 run (MediaPipe bucket, SHA-256 4d8b4a53…, verified
+equal to the evaluated file) to `~/.cache/podcast-ad-removal/
+yamnet.tflite` or `$PAD_YAMNET_MODEL`. With the flag on but no model or
+runtime, the pipeline now logs once and the vote is a no-op.

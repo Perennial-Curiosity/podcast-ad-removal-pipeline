@@ -88,6 +88,14 @@ mechanism.
   `podcasts/<id>/episodes/<slug>/` working dirs (original MP3, chunk
   transcripts, marked files).
 
+- Optional music-bed vote (`PAD_MUSICBED_VOTE=1`, **off by default**,
+  EVAL_LOG Experiment 16): `pip install ai-edge-litert` (or
+  `tflite-runtime`) and `python3 pipeline/fetch_yamnet.py`, which saves
+  the 4.1 MB YAMNet TFLite model (MediaPipe bucket, SHA-256 checked) to
+  `~/.cache/podcast-ad-removal/yamnet.tflite` or `$PAD_YAMNET_MODEL`.
+  Without the runtime or model the vote logs once and does nothing.
+  `PAD_MUSICBED_THREADS` (default 2) sets its CPU threads.
+
 ## Running
 
 ```bash

@@ -8,3 +8,6 @@ python_speech_features
 # Only needed by detect_narrative_breaks, which is currently NOT wired
 # into detection. Install it if you plan to wire that method in.
 sentence-transformers
+# Optional: only for the music-bed vote (PAD_MUSICBED_VOTE=1, off by
+# default). Also needs the YAMNet model: python3 pipeline/fetch_yamnet.py
+# ai-edge-litert
