@@ -119,6 +119,20 @@ REFINE_TAIL_FROM_TARGET = os.environ.get("PAD_REFINE_TAIL_FROM_TARGET", "1") != 
 # C: brand-orphan windows are synthetic (padded / pause-snapped); they vote
 #    but are not used as end-refine targets.
 REFINE_SKIP_ORPHAN_ENDS = os.environ.get("PAD_REFINE_SKIP_ORPHAN_ENDS") == "1"
+# Legacy PR #1 (BLAB validation, 2026-11-05) ports. Both OFF by default;
+# they change detection, so each needs its own A/B before it can default on
+# (EVAL_LOG Experiment 23).
+# Duplicate ad-evidence gate: a verbatim-repeat cluster may vote/mark only
+# if its span carries an ad cue (spoken URL, promo/CTA wording, opening cue,
+# description sponsor). Interviews repeat pet phrases minutes apart
+# (BLAB iICjXqb-jmI). PAD_DUP_EVIDENCE_GATE=1.
+DUP_EVIDENCE_GATE = os.environ.get("PAD_DUP_EVIDENCE_GATE") == "1"
+# Promo-code CTA: wider "use the code X" lead-ins, a 20 s floor for
+# code- CTA blocks (BLAB 1mYpuu5Wcjw BetUS 20-30 s spots) and a bounded
+# [anchor-45 s, anchor+15 s] fallback when no cue/pause expansion works
+# (BLAB 1m1ye7pTgs0). PAD_PROMO_CODE_CTA=1.
+PROMO_CODE_CTA = os.environ.get("PAD_PROMO_CODE_CTA") == "1"
+PROMO_CODE_MIN_LEN = 20
 # Produced edge spots (preroll/postroll) often run 15–30s, shorter
 # than a mid-roll host-read. Used only at episode edges.
 EDGE_MIN_AD_LEN = 15
@@ -607,7 +621,83 @@ def _parse_rss_chapters(body):
     return out
 
 
+# ElementTree item parser (PR #4 port). Off by default: main already rejects
+# truncated / ill-formed feeds in _validate_feed_xml, and the regex parser is
+# the reference the A/B baselines were measured with. PAD_ET_PARSE_ITEMS=1;
+# any ET failure or item-count mismatch falls back to the regex parser.
+ET_PARSE_ITEMS = os.environ.get("PAD_ET_PARSE_ITEMS") == "1"
+
+
 def parse_items(xml):
+    """RSS items. PAD_ET_PARSE_ITEMS=1 uses _parse_items_et with the regex
+    parser as fallback; otherwise the regex parser (main's behaviour)."""
+    if ET_PARSE_ITEMS:
+        try:
+            return _parse_items_et(xml)
+        except Exception as exc:  # ParseError, count mismatch, ...
+            log(f"  parse_items: ElementTree path failed ({exc!r}); "
+                "using regex parser")
+    return _parse_items_regex(xml)
+
+
+def _parse_items_et(xml):
+    """ElementTree variant of _parse_items_regex, same items and fields.
+
+    PR #4's version re-serialised each <item> with ET.tostring(), which
+    renames namespace prefixes (psc: -> ns0:) and so silently emptied
+    rss_chapters; here the raw <item> bodies are sliced exactly as the
+    regex parser does and feed _parse_rss_chapters /
+    extract_transcript_tags unchanged. ET supplies the text fields. A
+    CDATA-wrapped field is html-unescaped (the regex parser unescapes the
+    CDATA content too); a plain field is already decoded once by ET.
+    Raises on ill-formed XML or when ET and the regex slicer disagree on
+    the item count (the caller then falls back to the regex parser)."""
+    import xml.etree.ElementTree as ET
+    try:
+        import transcript_diff
+    except ImportError:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import transcript_diff
+    root = ET.fromstring(xml)
+    channel = root if root.tag == "channel" else root.find("channel")
+    if channel is None:
+        raise ValueError("no <channel>")
+    elems = channel.findall("item")
+    bodies = [m.group(1) for m in re.finditer(r"<item>(.*?)</item>", xml, re.S)]
+    if len(elems) != len(bodies):
+        raise ValueError(f"item count mismatch: ET {len(elems)} vs "
+                         f"regex {len(bodies)}")
+    items = []
+    for el, body in zip(elems, bodies):
+        def tag(name):
+            e = el.find(name)
+            if e is None or e.text is None:
+                return ""
+            val = e.text.strip()
+            if re.search(rf"<{name}[^>]*>\s*<!\[CDATA\[", body):
+                val = unescape(val).strip()
+            return val
+        enc = el.find("enclosure")
+        audio_url = enc.get("url", "") if enc is not None else ""
+        items.append({
+            "guid": tag("guid") or audio_url,
+            "title": tag("title"),
+            "pubDate": tag("pubDate"),
+            "description": tag("description"),
+            "audio_url": audio_url,
+            "rss_chapters": _parse_rss_chapters(body),
+            # Transcript rule (2026-11-11, owner): a feed carrying
+            # podcast:transcript tags already has a second transcript
+            # to compare against, so the dynamic-slot second download
+            # is skipped for the whole podcast (see main() and
+            # _run_dynamic_for_episode).
+            "has_transcript": bool(re.search(r"<podcast:transcript\b", body)),
+            "transcript_tags": transcript_diff.extract_transcript_tags(body),
+        })
+    return items
+
+
+def _parse_items_regex(xml):
     try:
         import transcript_diff
     except ImportError:
@@ -3230,7 +3320,8 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     candidates.extend([(s, e, l, 'brand-orphan') for s, e, l in _method_brand_orphan(words, sponsors, silences)])
     candidates.extend([(s, e, l, 'cluster') for s, e, l in _method_cluster(words, sponsors, silences)])
     candidates.extend([(s, e, l, 'cluster-popular') for s, e, l in _method_cluster_popular(words, sponsors, silences)])
-    candidates.extend([(s, e, l, 'duplicate') for s, e, l in find_duplicate_segments(words)])
+    candidates.extend([(s, e, l, 'duplicate') for s, e, l in find_duplicate_segments(
+        words, sponsors=sponsors if DUP_EVIDENCE_GATE else None)])
     candidates.extend([(s, e, l, 'chapter') for s, e, l in _method_chapter(words, chapters, silences, audio_duration=audio_duration)])
     if mp3_path:
         candidates.extend([(s, e, l, 'voice') for s, e, l in _method_voice(words, mp3_path)])
@@ -3526,7 +3617,12 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     for s, e, label, method in candidates:
         if method in _single_methods:
             dur = e - s
-            if not (MIN_AD_LEN <= dur <= MAX_AD_LEN):
+            # PAD_PROMO_CODE_CTA: a spoken "use the code X" read is almost
+            # never anything but an ad, and YouTube-show spots run 20-30 s.
+            _min_len = (PROMO_CODE_MIN_LEN
+                        if PROMO_CODE_CTA and method == 'cta'
+                        and label.startswith('code-') else MIN_AD_LEN)
+            if not (_min_len <= dur <= MAX_AD_LEN):
                 continue
             # Single-method cluster blocks need a spoken URL for that
             # sponsor nearby (2026-10-28): dense mentions alone can be
@@ -5265,6 +5361,29 @@ def _method_edge_adlike(words, silences):
     return merged
 
 
+def _promo_code_fallback(words, silences, hits):
+    """Bounded segment for a promo-code CTA with no cue/pause expansion
+    (PR #1, BLAB 1m1ye7pTgs0: hosts drop the code mid-read with no opening
+    cue and no clean closing pause). A spoken "use the code X" is
+    near-certain ad evidence, so keep [anchor-45 s, anchor+15 s] snapped to
+    pauses instead of dropping the read. Returns (start, end, label) or
+    None. Only called under PAD_PROMO_CODE_CTA."""
+    t = words[hits[-1]][0]
+    pauses = get_pauses(words, silences)
+    start, end = max(0.0, t - 45.0), t + 15.0
+    for ps, pe in pauses:
+        if ps >= start and ps - start <= 10.0:
+            start = ps
+            break
+    for ps, pe in reversed(pauses):
+        if pe <= end and end - pe <= 10.0:
+            end = pe
+            break
+    if 20 <= end - start <= 180:
+        return (start, end, "promo-code fallback")
+    return None
+
+
 def _method_cta(words, sponsors, silences, own_domains=None):
     """Method 'cta': Generic URL/promo-code CTA detection.
     Returns [(start, end, label)] independently."""
@@ -5289,6 +5408,8 @@ def _method_cta(words, sponsors, silences, own_domains=None):
             tail = _expand_url_tail(words, silences, url_idx)
             if tail:
                 seg = tail
+        if seg is None and PROMO_CODE_CTA and brand.startswith("code-"):
+            seg = _promo_code_fallback(words, silences, hits)
         if seg:
             results.append((seg[0], seg[1], brand))
     # Bare spoken URL + mid-spot body language, no directional CTA
@@ -5805,9 +5926,39 @@ def _method_reverb(words, mp3_path):
     return out
 
 
-def find_duplicate_segments(words, min_shingle=8, min_gap=60, min_dur=15):
+def _span_has_ad_evidence(words, s, e, sponsors=None):
+    """Ad-evidence gate for duplicate clusters (PR #1, BLAB 2026-11-05).
+    Interviews repeat pet phrases verbatim minutes apart (BLAB
+    iICjXqb-jmI: 6 of 7 false-positive blocks), which matches the
+    8-word-shingle rule. An inserted ad that runs verbatim almost always
+    carries one ad cue in its span: a spoken URL, promo/CTA wording, an
+    opening sponsor cue, or a description-sponsor mention."""
+    span = [w for w in words if s <= w[0] <= e]
+    if not span:
+        return False
+    nw_span = norm_words(span)
+    if find_bare_urls(nw_span):
+        return True
+    joined = ' '.join(t for t in nw_span if t).lower()
+    if re.search(r'\b(promo(tional)? code|use code|coupon code|code [a-z0-9]{2,15}'
+                 r'|visit|check out|sign up|learn more|get started|shop now'
+                 r'|subscribe|follow us|dot com)\b', joined):
+        return True
+    for cue in OPEN_CUES:
+        if cue in joined:
+            return True
+    if sponsors:
+        for sp in sponsors:
+            if find_mentions(nw_span, sp['variants']):
+                return True
+    return False
+
+
+def find_duplicate_segments(words, min_shingle=8, min_gap=60, min_dur=15,
+                            sponsors=None):
     """Find verbatim-repeated segments (inserted ads run 2+ times).
-    Returns [(start, end, label)]."""
+    With sponsors given (PAD_DUP_EVIDENCE_GATE) a cluster must also carry
+    an ad cue (_span_has_ad_evidence). Returns [(start, end, label)]."""
     from collections import defaultdict
     nw = norm_words(words)
     # Build shingles: 8 normalized words -> list of timestamps
@@ -5846,6 +5997,9 @@ def find_duplicate_segments(words, min_shingle=8, min_gap=60, min_dur=15):
         ds = max(0, cs - 20)
         de = ce + 20
         if de - ds >= min_dur:
+            if sponsors is not None and not _span_has_ad_evidence(
+                    words, ds, de, sponsors):
+                continue
             result.append((ds, de, f"duplicate-{i+1}"))
     return result
 
@@ -7560,6 +7714,32 @@ def _split_glued_midrolls(words, nw, blocks, min_part=30.0):
     return out
 
 
+# PAD_PROMO_CODE_CTA lead-ins (PR #1, BLAB KWQMS_s4lu8 / 1mYpuu5Wcjw):
+# "using code X", "with code X", "use/try/enter the|this|a|your code X".
+# A bare "the code runs/containing/downloaded" is Security Now tech talk,
+# not a promo code (SN 1103 A/B caught 4 FPs from a looser pattern), so
+# a promo verb must be in the lead-in and the value must look like a code.
+_PROMO_CODE_STOP_VALUES = {"of", "is", "in", "that", "for", "and", "to", "it",
+                           "here", "what", "we", "you", "i", "a", "the",
+                           "word", "words", "name", "names"}
+
+
+def _promo_code_lead_ok(nw, i):
+    return ((i >= 1 and nw[i - 1] in ("use", "using", "promo", "with")) or
+            (i >= 2 and nw[i - 2] == "promo") or
+            (i >= 2 and nw[i - 2] in ("use", "using", "try", "enter")
+             and nw[i - 1] in ("the", "this", "a", "your")))
+
+
+def _plausible_code_value(v):
+    if v in _PROMO_CODE_STOP_VALUES:
+        return False
+    # long "-ing"/"-ed" participles are tech talk, not promo codes
+    if len(v) >= 8 and (v.endswith("ing") or v.endswith("ed")):
+        return False
+    return True
+
+
 def find_url_mentions(nw, own_domains=None):
     """Find ad-like URL/CTA mentions: [(brand, word_index)].
 
@@ -7580,8 +7760,12 @@ def find_url_mentions(nw, own_domains=None):
     # promo codes are standalone CTAs
     for i in range(L):
         if nw[i] == "code" and i + 1 < L:
-            if (i >= 1 and nw[i - 1] in ("use", "promo")) or \
-               (i >= 2 and nw[i - 2] == "promo"):
+            if PROMO_CODE_CTA:
+                if _promo_code_lead_ok(nw, i) and \
+                        _plausible_code_value(nw[i + 1]):
+                    out.append((f"code-{nw[i + 1]}", i + 1))
+            elif (i >= 1 and nw[i - 1] in ("use", "promo")) or \
+                    (i >= 2 and nw[i - 2] == "promo"):
                 out.append((f"code-{nw[i + 1]}", i + 1))
     # CTA + nearby URL = ad anchor
     for i in range(L):
