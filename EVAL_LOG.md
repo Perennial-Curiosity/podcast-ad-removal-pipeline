@@ -2166,7 +2166,7 @@ Takeaways:
   snapping inside pods. The edge gains remain: |end| 2.99 → 2.47, within-2 s
   43 → 55% (snap+trim).
 
-## Experiment 20 — repeat-ad detector: ad copy that recurs across a show's episodes (2026-11-29, flag OFF)
+## Experiment 22 — repeat-ad detector: ad copy that recurs across a show's episodes (2026-11-29, flag OFF)
 
 Question: Exp 19 showed most exact cross-episode repeats near ad edges
 are *ad copy* (one DAI campaign served to many episodes of a show). Can
@@ -2264,7 +2264,7 @@ Next:
 3. Test with larger libraries (the app will have many episodes).
 4. Port the matching to a ±60 s / hash scheme for phones.
 
-### Experiment 20b and review fixes (Muse, PR #8; run `ra-v4`, 2026-11-29)
+### Experiment 22b and review fixes (Muse, PR #8; run `ra-v4`, 2026-11-29)
 
 Changes (all still behind `PAD_REPEAT_ADS`, default off):
 - **Floors.** `REPEAT_AD_MIN_S` 15 → 30 s (the heat-map floor). A new
@@ -2290,14 +2290,14 @@ Changes (all still behind `PAD_REPEAT_ADS`, default off):
   then the PR #7 sound-change snap with its pod guard; ported here
   without pod-merge, flags off for the global path).
 
-DAI (`ra-v4` = Exp 19 + Exp 20, base `ba-v3` = Exp 19):
+DAI (`ra-v4` = Exp 19 + Exp 22, base `ba-v3` = Exp 19):
 
 | GT mode | variant | cov F1 | P / R | TP/FP | median abs edge | within 1 s / 2 s | abs start / end | signed start / end |
 |---|---|---|---|---|---|---|---|---|
 | diff+supp | Exp 19 | 82.1 | 85.2 / 79.3 | 23/4 | 2.23 | 28% / 43% | 12.74 / 2.99 | −2.09 / −2.51 |
-| diff+supp | + Exp 20 | **86.2** | 86.2 / **86.2** | 25/4 | 2.41 | 26% / 42% | 11.97 / 5.86 | −2.17 / −4.62 |
+| diff+supp | + Exp 22 | **86.2** | 86.2 / **86.2** | 25/4 | 2.41 | 26% / 42% | 11.97 / 5.86 | −2.17 / −4.62 |
 | diff | Exp 19 | 77.3 | 63.0 / 100 | 17/10 | 2.23 | 24% / 38% | 13.83 / 5.14 | −10.18 / −1.75 |
-| diff | + Exp 20 | 73.9 | 58.6 / 100 | 17/12 | 2.23 | 24% / 38% | 13.83 / 5.14 | −10.18 / −1.75 |
+| diff | + Exp 22 | 73.9 | 58.6 / 100 | 17/12 | 2.23 | 24% / 38% | 13.83 / 5.14 | −10.18 / −1.75 |
 
 Per genre (diff+supp): health 80 → 100, interviews 67 → 100, sports
 44 → 40. The re-snap did not help: Science Vs is now 132.8–269 (GT
@@ -2307,7 +2307,7 @@ the snap diagnostic have no library (no-op). V4V: ra-v1 made 0 new
 blocks and every change here only removes or restricts, so unchanged.
 
 Owner GT (Unsubscribe 286/287, 12 dynamic slots; see Exp 19 and
-`eval/bumper_anchor/owner_unsub/`), Exp 20 alone vs base: recall 1.00 →
+`eval/bumper_anchor/owner_unsub/`), Exp 22 alone vs base: recall 1.00 →
 1.00, FP 11 → 11, median 2.92 → 2.92, within 1 s 12.5% → 16.7% (the 287
 post-roll end grew 8209.6 → 8211.6, exactly the slot end), within 2 s
 12.5% → 12.5%. No new block on either episode; nothing at the 287
@@ -2321,7 +2321,7 @@ Athletic partial). Flag stays off; not proposed for merge. The useful
 part is the corroborator (grow) path; next would be grow-only mode plus
 a better partial rule.
 
-### Experiment 20c — rebased onto main (2026-12-04; no new numbers)
+### Experiment 22c — rebased onto main (2026-12-04; no new numbers)
 
 PR #9 (`grok/repeat-ads`) was stacked on `grok/bumper-anchor`; main now
 has #5, #10, #11 (music-bed) and #12 (Exp 18/19 repeat-anchor, which
@@ -2331,10 +2331,11 @@ of main. One conflict, in `detect_ad_blocks`, where #9 widened the
 and main added `_final_floor_recheck`. Resolution: anchor/repeat call,
 then the ported sound-change snap/trim, then the final floor re-check,
 so the re-check also covers blocks moved by this PR's stages.
-`PAD_REPEAT_ADS` stays off by default and the Exp 20 numbers above are
-unchanged (measured on the pre-rebase branch). Experiment 20 is the next
-free number on main (main ends at 19; 17 is reserved for the open
-sound-change PR #7). The PR #7 snap port in this commit still duplicates
-that PR's code; whichever of the two merges second will need to drop it.
+`PAD_REPEAT_ADS` stays off by default and the Exp 22 numbers above are
+unchanged (measured on the pre-rebase branch). Numbered Exp 22 / 22b /
+22c so they do not clash with PR #13 (the sound-change rebase of #7),
+which uses Exp 17, 17b, 20, 20b, 20c and 21; main itself ends at 19.
+The PR #7 snap port in this commit still duplicates that PR's code
+(now in #13); whichever of the two merges second will need to drop it.
 Flag-off check: see the PR body. Not proposed for merge (fails the
-TESTS.md rule, see 20b).
+TESTS.md rule, see 22b).

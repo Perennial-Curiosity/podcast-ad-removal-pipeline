@@ -316,7 +316,7 @@ BUMPER_MIN_LEN_S = 2.5
 BUMPER_MAX_MOVE_S = float(os.environ.get("PAD_BUMPER_MAX_MOVE", 5.0))
 BUMPER_USE_SELF = os.environ.get("PAD_BUMPER_SELF", "0") == "1"
 BUMPER_MAX_LIBRARY = 6
-# Repeat-ad detector (Experiment 20, OFF by default; PAD_REPEAT_ADS=1):
+# Repeat-ad detector (Experiment 22, OFF by default; PAD_REPEAT_ADS=1):
 # audio that recurs in other episodes of the show AND has an ad cue in
 # its words becomes a block. Uses the same library as BUMPER_ANCHOR.
 REPEAT_ADS = os.environ.get("PAD_REPEAT_ADS") == "1"
@@ -6718,7 +6718,7 @@ def _repeat_ad_floor(s, e, duration):
 def _repeat_ad_blocks(words, runs, blocks, duration=None, candidates=None, nw=None,
                       house_plugs=None):
     """Blocks from audio that recurs in other episodes of the show
-    (Experiment 20, PAD_REPEAT_ADS=1). Library runs (other episodes only,
+    (Experiment 22, PAD_REPEAT_ADS=1). Library runs (other episodes only,
     never self-repeats) are merged into segments. A segment is used only
     if it is REPEAT_AD_MIN_S..REPEAT_AD_MAX_S long, recurs in at least
     REPEAT_AD_MIN_EPS library episodes, carries a sponsor / URL / promo
@@ -6845,7 +6845,7 @@ def _bumper_anchor_blocks(mp3_path, blocks, words=None, anchor=True, repeat_ads=
                                    candidates=candidates, nw=nw)
         new = [b for b in blocks if (round(b[0], 2), round(b[1], 2)) not in before]
         if new and nw is not None:
-            # Exp 20b: repeat-run edges are acoustic and coarse; put new /
+            # Exp 22b: repeat-run edges are acoustic and coarse; put new /
             # grown blocks on a sentence/pause, then on the nearest strong
             # sound change (PR #7 snap with its pod guard).
             keep = [b for b in blocks if (round(b[0], 2), round(b[1], 2)) in before]
@@ -8280,7 +8280,7 @@ GENERIC_AD_TITLES = {
     "ad", "ads", "advertisement", "advertisements", "sponsor", "sponsors",
     "sponsored", "commercial", "commercials", "adbreak", "ad break",
     "promo", "promotion", "break",
-    "repeatad",  # Exp 20 'repeat-ad' artifact label (normalised, '-' dropped)
+    "repeatad",  # Exp 22 'repeat-ad' artifact label (normalised, '-' dropped)
 }
 
 
