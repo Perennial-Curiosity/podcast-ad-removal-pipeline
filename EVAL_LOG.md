@@ -1564,6 +1564,257 @@ strips, so main's BLAB number understates it.
 
 90 unit tests pass.
 
+## Experiment 15b — Muse review of PR #5: fixes and repo-standard numbers (2026-11-29)
+
+Muse's review (PR #5, "DO NOT MERGE as-is") asked for repo-ground-truth
+evidence in the repo-standard format, removal of `xpromo` as a single
+method, evidence for the 15s edge floor, and a final floor re-check.
+
+### Code changes
+
+- `xpromo` removed entirely (detector, single-method entry, the 15s
+  single-method floor path, the positive test). Cross-promos stay out
+  of ad marking per T2-N7 / TESTS.md entry 58. Restore from 3aa53c7
+  only if the owner decides DAI-inserted cross-promos are ads.
+- `_final_floor_recheck` after the last snap: a block below its floor
+  (30s; 15s for an edge/underwrite block within 90s of an episode edge)
+  by more than `FINAL_FLOOR_TOLERANCE` (10%) gets its single pre-stage
+  block's edges back if that span clears a floor (keeping the
+  pre-stage label when a split relabelled an edge block), else it is
+  dropped. Without the tolerance the re-check restored two short DAI
+  blocks on Unsubscribe (14.9s, 28.5s) to worse pre-stage edges
+  (286 pre-roll end +14s; 287 slot-4 start -8.5s).
+- MKL guard: `MKL_ENABLE_INSTRUCTIONS=AVX512_E1` is set only when
+  /proc/cpuinfo has `amx_int8`; `PAD_MKL_GUARD=0` disables it.
+
+### Ground truth used
+
+- Unsubscribe 286/287 (primary): owner marks (9 + 8 ads) are on the
+  original episode clock and that audio is not available; current
+  downloads carry rotated ads. Reused the PR #7 mapping
+  (`pad-novelty/eval/owner_ab/`): the 10 host-read marks are mapped onto
+  today's download by aligning Muse's Drive transcript of the marked
+  copy with ours; the 7 owner dynamic slots use today's fills with
+  edges from word gaps. Scored with its `owner_score2.py` (17 ads).
+- Unsubscribe A/B diff slots (secondary, as PR #6/#8): 12 slots from
+  the historical A/B pair, exact on the A clock (DAI12).
+- SponsorBlock 25 episodes / 107 labels: labels are now on the box,
+  but they are anchored to Muse's copy-A transcripts, and neither the
+  copy-A audio nor the transcripts (sb_eval/transcripts, silences,
+  voice/reverb caches, ab_detect.py / ab_score.py) are on Drive or in
+  the repo. Current-feed audio has rotated ads (clock shifts), and no
+  Whisper model is cached here, so **the SB set was not run**.
+- Security Now 1101 has no owner marks (detector-regression intervals
+  only) and is not used as truth.
+- Grok sets: DAI 10-ep diff (17 ads) and DAI_full (+29 hidden ads, 46),
+  spliced batch1/batch2 (notes, brands), BLAB 48.
+
+Metric: coverage >= 50% match; median |edge err| over both edges; % of
+edges within 1s/2s; p90; signed mean start/end (pred - truth). FP =
+predicted blocks overlapping no truth ad.
+
+### Owner truth: Unsubscribe 286/287, 17 ads (repo-standard)
+
+| config | recall | FP | median | <=1s | <=2s | p90 | signed start / end |
+|---|---|---|---|---|---|---|---|
+| main (94b2bfa) | 15/17 | 4 | 5.35 | 20.0% | 30.0% | 18.7 | -3.92 / +2.37 |
+| PR #5 (defd411) | 16/17 | 5 | **3.59** | **28.1%** | **43.8%** | 20.0 | -4.63 / +4.92 |
+| PR #5, edge floor 30s | 16/17 | 5 | 4.07 | 28.1% | 40.6% | 20.2 | -4.63 / +6.59 |
+
+Host-read 10: main 10/10, median 4.68, 15% / 30%; PR #5 10/10, 3.59,
+20% / 40%. Dynamic 7: main 5/7, 7.95, 30% / 30%; PR #5 6/7, 6.39,
+41.7% / 50%.
+
+Decision rule, PR #5 vs main: median improves (5.35 -> 3.59), within 1s
+improves (20.0 -> 28.1%), recall up (+0.06). FP 4 -> 5 is +1 block
+(above the ~10% line on n = 2 episodes). The extra block is 287
+8148-8210s, which is the A/B diff slot 8179.5-8211.6s: a post-roll ad
+inserted in today's download that the owner's copy did not carry. All
+5 PR "FP" blocks (and main's 4) sit on such today-only DAI slots.
+
+Edge floor ablation (only the four block-floor sites at 30s, the
+constant's other uses unchanged): the 15s floor is better on owner
+truth (median 3.59 vs 4.07, within 2s 43.8 vs 40.6%, recall and FP
+equal). KEEP the 15s edge floor.
+
+### Unsubscribe A/B diff slots (12 slots, exact, A clock)
+
+| config | recall | median | <=1s | <=2s | p90 | signed start / end |
+|---|---|---|---|---|---|---|
+| main | 10/12 | 7.0 | 15.0% | 20.0% | 18.6 | -10.6 / +5.95 |
+| PR #5 strict re-check (92002cc) | 12/12 | 4.81 | 12.5% | 12.5% | 22.2 | -13.38 / +3.31 |
+| PR #5 (defd411, 10% tolerance) | 12/12 | 2.92 | 12.5% | 12.5% | 22.2 | -12.42 / +1.97 |
+
+On these slots PR #5's ends sit 2.1-2.8s before the slot end (speech
+side, M23) where the diff slot includes the trailing silence/fill;
+this costs within-1s here and is a truth-convention question.
+
+### Grok sets (PR #5 defd411 vs main; FP = blocks overlapping no truth)
+
+| set | main recall / FP / median / <=1s / p90 | PR #5 recall / FP / median / <=1s / p90 |
+|---|---|---|
+| DAI 17 | 0.18 / 6 / 11.81 / 0% / 30.9 | 1.00 / 10 / 2.68 / 20.6% / 25.0 |
+| DAI_full 46 | 0.22 / 0 / 4.29 / 25% / 25.5 | 0.57 / 1 / 2.85 / 26.9% / 29.0 |
+| batch1 | 0.21 / 2 / 5.34 / 20% / 19.7 | 0.38 / 3 / 5.83 / 18.5% / 41.9 |
+| batch2 notes | 0.24 / 4 / 5.06 / 8.3% / 39.9 | 0.33 / 6 / 5.07 / 14.0% / 40.6 |
+| batch2 brands | 0.36 / 8 / 5.72 / 11.1% / 45.3 | 0.41 / 7 / 5.76 / 12.9% / 43.5 |
+| BLAB 48 | 0.04 / 1 / 4.00 / 16.7% / 69.1 | 0.29 / 9 / 5.89 / 25.6% / 43.6 |
+
+Medians over different matched sets are not like-for-like; on the ads
+both match, PR #5's median is lower on 5 of 6 sets (batch1 5.50 vs
+5.34, within 1s equal). Coverage F1 unchanged from Exp 15 except batch2
+notes 40.3 -> 42.4 (TP 25, FP 18) and brands 50.8 -> 51.2 after the
+xpromo removal; V4V 1.71% / 1.11 per h; snap 5.44 / 8.78 / 4.86.
+
+### Still missing
+
+- SponsorBlock 25-ep set: copy-A audio/transcripts and Muse's
+  ab_detect.py / ab_score.py. Labels alone cannot be scored.
+- Security Now 1101 owner marks (only detector-regression intervals).
+- MKL guard confirmation on the live host (`grep -o amx_int8 /proc/cpuinfo`).
+- Owner decision on DAI-inserted cross-promos (xpromo stays removed).
+
+## Experiment 15c — SponsorBlock-25 fragmentation: root causes and rework of PR #5 (2026-12-03)
+
+Muse's re-review (PR #5, 2026-12-03) measured #5 on SponsorBlock-25: 74/107 found, 73 FP
+vs main 81/107, 37 FP, with single reads split into pieces (SN-1103 Bitwarden -> 3).
+
+**Setup.** Muse's harness (`ab_detect.py` / `ab_score.py`, Drive `muse/`) mirrored locally
+(`run_sb.py`, `sb_score.py`: label-level recall at >=50% coverage, FP = block overlapping no
+label, signed per-edge error, median, within 1 s / 2 s, p90). 24 of 25 episodes re-downloaded
+from their feeds (unsubscribe-287's SB audio not obtainable -> 102 labels) and transcribed with
+the pipeline's own Whisper (2 threads, MKL guard). Today's downloads carry rotated dynamic
+ads, so labels are scored unshifted on all 24 ("ALL", clock noise included) and separately on
+the 5 episodes whose length matches Muse's RSS metadata within 1.5 s ("STABLE").
+Baseline reproduction: main FP **37 = Muse's 37** exactly; matched 66/102 (Muse 81/107 —
+the gap is the 287 labels plus clock-shifted labels on today's audio); #5 head FP 67 (Muse 73).
+
+**Root causes (bisected by flag/ablation on top of main):**
+1. Heat-map vote counting. #5 counted each *method* once per second; main counts each
+   candidate (a brand emitting `bitwarden` and `bitwarden.com` votes twice). In SN-1103 the
+   22 s brand-only stretch 5748-5770 fell to 1 vote, so one 203 s heat-map block became two.
+   -> main's counting restored; old behaviour `PAD_DISTINCT_VOTES=1`.
+2. `_split_glued_midrolls` (new in #5) cut those blocks again (Bitwarden 5645-5842 -> 52 s + 18 s;
+   SN-1097 OutSystems, SN-1099 ThreatLocker, Huberman Function, Unsubscribe STOPBOX,
+   Vergecast Shopify). -> off by default, `PAD_SPLIT_GLUED=1`.
+3. `_final_floor_recheck` restored a split's short tail to the pre-stage span, re-gluing the
+   gap the split removed (Vergecast Shopify 1826-1856 + restored 1856-1930). -> a short
+   piece that shares its pre-stage span with another final block is dropped, not restored.
+4. `_method_edge_adlike` (new in #5) added ~13 short end-of-episode blocks (show self-promos,
+   protocolsbook, edge-ad) that SB does not label. -> off by default, `PAD_EDGE_ADLIKE=1`.
+5. Post-grow end refine re-trimmed ends that the first refine had reverted as below floor
+   (Lex 2715-2750 -> 2744). -> only ends that growth/pod merge moved are re-trimmed;
+   `PAD_POST_GROW_REFINE_ALL=1` restores the old pass.
+
+**SponsorBlock-25** (102 labels ALL / 23 STABLE):
+
+| config | set | matched | FP | median | ≤1s | ≤2s | p90 | signed start / end |
+|---|---|---|---|---|---|---|---|---|
+| main | ALL | 66 | 37 | 7.4 | 25.0% | 37.9% | 44.1 | +1.5 / -1.9 |
+| #5 old head a512d58 | ALL | 67 | 67 | 6.5 | 23.9% | 34.3% | 43.7 | +3.0 / +0.8 |
+| r8 (causes 1-4 fixed) | ALL | 72 | 30 | 6.7 | 22.2% | 32.6% | 44.2 | +2.5 / +2.7 |
+| r8 + no snap | ALL | 71 | 31 | 6.9 | 19.7% | 31.7% | 49.1 | +2.0 / +2.3 |
+| **r9 = new head** | ALL | **72** | **30** | **6.8** | 21.5% | 31.9% | 44.2 | +2.5 / +3.2 |
+| main | STABLE | 17 | 8 | 6.2 | 17.6% | 35.3% | 26.3 | -7.8 / +1.1 |
+| #5 old head | STABLE | 16 | 13 | 5.2 | 12.5% | 25.0% | 20.3 | +5.7 / -6.8 |
+| **r9** | STABLE | 17 | 6 | **5.2** | 11.8% | 20.6% | 32.6 | +0.2 / -5.6 |
+
+On the 61 labels both main and r9 match (ALL): median 7.4 -> 5.75 s, ≤1 s 25.4% -> 24.6%,
+≤2 s 37.7% -> 35.2%. STABLE shared (16): 6.25 -> 5.2 s, ≤1 s 21.9% -> 18.8% (one edge).
+Ablations on the old head: no split FP 67->59; no grow 67->63; no pod-merge 67->71 (pod merge helps).
+
+**Unsubscribe 286/287 owner truth (17 ads, mapped to today's clock):** main 15/17 FP 4
+median 5.35 ≤1s 20.0% ≤2s 30.0% p90 18.7; r9 15/17 FP 5 median 4.07 ≤1s 26.7% ≤2s 40.0% p90 20.7.
+(The extra FP is the 287 post-roll 8148-8210, a real DAI slot on today's copy.)
+
+**Gates (r8; r9 differs only in the post-grow refine):** batch1 notes F1 45.4% (main-shim 25.4%,
+old head 44.6%), batch2 notes 44.2% (32.7 / 42.4), batch2 brands 50.8% (45.0 / 51.2), BLAB48
+36.5% TP33/FP13 (8.2% / 39.2% TP39/FP25), V4V clean FP 1.71% 1.11/h (1.69% / 1.71%), snap unchanged.
+
+**Decision under the repo A/B rule:** recall +0.059 (ALL), FP -19%, median improves (ALL and
+STABLE, owner) — but **≤1 s does not hold on SponsorBlock** (25.0 -> 21.5 ALL, 17.6 -> 11.8
+STABLE), mainly because the speech/sentence snap moves edges a few seconds off SB's
+marks on host reads (Lex 2751 -> 2746) while helping elsewhere (removing it is worse:
+19.7%). **r9 does not pass the rule on SB-25**; it passes on owner 286/287. Best
+trade-off, not a KEEP. Next: make the snap edge-specific (keep the start snap, test an
+end snap that does not cross the last mention + sign-off) and re-run.
+
+### Experiment 15d — end-snap restriction (`PAD_SNAP_END_NO_INWARD=1`, default off) (2026-12-03)
+Hypothesis: the end snap pulling an end inward without a spoken sign-off (Lex 2750 -> 2746)
+causes the SB-25 ≤1 s loss. Variant r10 = head r9 + "an end may not move inward unless a
+sign-off justifies it" (the snap already never crossed the last sponsor mention).
+
+| config | set | matched | FP | median | ≤1s | ≤2s | p90 |
+|---|---|---|---|---|---|---|---|
+| main | ALL (102) | 66 | 37 | 7.4 | 25.0% | 37.9% | 44.1 |
+| r9 (head) | ALL | 72 | 30 | 6.8 | 21.5% | 31.9% | 44.2 |
+| r10 | ALL | 72 | 30 | 6.8 | 22.9% | 34.0% | 47.9 |
+| main | STABLE (23) | 17 | 8 | 6.2 | 17.6% | 35.3% | 26.3 |
+| r9 | STABLE | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| r10 | STABLE | 17 | 6 | 5.2 | 17.6% | 29.4% | 32.6 |
+| main / r10 | 61 shared labels | | | 7.4 / 5.75 | 25.4% / 26.2% | 37.7% / 37.7% | |
+
+Owner 286/287 (17 ads): main 15/17 FP4 med 5.35 ≤1s 20.0% ≤2s 30.0%; r9 15/17 FP5 4.07 26.7% 40.0%;
+r10 15/17 FP5 4.92 23.3% 36.7% p90 20.7.
+
+Per-edge: r10 has the same absolute count of ≤1 s edges as main (33); the ALL percentage falls only
+because 6 more labels are matched, none with a ≤1 s edge (clock-shifted). Remaining individual
+losses are not snap: SN-1096 17-141 end 140->135 (end refine), Huberman how-to-accelerate start
++41 s and Huberman art-of-happiness end +23 s (growth / pod merge).
+**Decision: not a KEEP.** ALL ≤1 s 22.9% < 25.0% (fails the rule as written), p90 worse (47.9 vs 44.1),
+and owner 286/287 gets worse than r9 (median 4.07 -> 4.92). The flag is committed default-off for
+reproducibility; the head's behaviour is unchanged. Gates were not re-run for r10 (flag off = r9 gates).
+Stopped here per the agreed plan.
+
+### Experiment 15e — three SB-25 edge cases: root causes and fixes (2026-12-04)
+
+Final config = flags A + B on by default, C off (`PAD_ANCHORED_GENERIC`, `PAD_REFINE_TAIL_FROM_TARGET`
+default on, `=0` restores the old behaviour; `PAD_REFINE_SKIP_ORPHAN_ENDS=1` opt-in).
+
+1. **Huberman "accelerate learning", David + Lingo pod 489-623, start +41 s.** #5's `_usable_variants`
+   drops generic single tokens, and "David" (davidprotein.com) is a first-name stem, so only the 1
+   `davidprotein` mention survived (main keeps the label variant: 8 mentions). The David brand
+   segment shrank, the pod's heat-map block started at 500 instead of 489, was labelled Lingo and the
+   mention-span cap cut the start to 530. **Fix A:** a sponsor whose label is a single dropped generic
+   word gets the bare word back as a variant when it is spoken within 60 s of an unambiguous mention
+   of the same sponsor in this episode (>= 2 such mentions). No show/brand lists. Start error 41.2 -> 0.1 s.
+2. **Huberman "true happiness", Helix 1121-1264, end +23 s.** A refine target exists (1241.2, end of the
+   closing "helixleap.com slash huberman 27% off" sentence), but `_should_inward_refine_end` judged the
+   tail from the *last mention* (1234), a span containing that very CTA, so it was "ad-like" and the trim was
+   skipped (the extra `helixleap` auto-sponsor widened the block to 1280; main's was 1242). **Fix B:** judge
+   only the span that would be cut (target -> end). End error +23.5 -> +0.4 s.
+3. **Security Now 1096, 17-141, end 140 -> 135.** The label includes the network tag ("podcasts you
+   love from people you trust, this is TWiT") to 141. #5's brand-orphan window ends at the pause after the
+   last mention (134.9, main padded to 176.8) and refine used that synthetic window end as a target.
+   **Flag C:** orphan windows vote but are not refine end targets. End error -5.5 -> +2.9 s (main -0.9).
+   Not defaulted on: see below.
+
+**Leave-one-out on SB-25 ALL (102 labels), all three on = 74 / FP 28 / med 6.7 / ≤1s 24.3% / p90 47.3:**
+without A 72/30/6.9/22.2/44.2 (A: +2 labels, -2 FP, +2.1 pts ≤1 s -> keep on);
+without B 74/28/6.9/23.6/47.3 (B: median 6.9 -> 6.7, ≤1 s +0.7 -> keep on);
+without C 74/28/6.7/24.3/**44.1** (C fixes case 3 but p90 44.1 -> 47.3, ≤1 s unchanged -> keep off).
+
+**Final (A+B, C off) vs main and r9:**
+
+| config | set | matched | FP | median | ≤1s | ≤2s | p90 | signed start / end |
+|---|---|---|---|---|---|---|---|---|
+| main | ALL (102) | 66 | 37 | 7.4 | 25.0% | 37.9% | 44.1 | +1.5 / -1.9 |
+| r9 | ALL | 72 | 30 | 6.8 | 21.5% | 31.9% | 44.2 | +2.5 / +3.2 |
+| **final** | ALL | **74** | **28** | **6.7** | 24.3% | 33.8% | 44.1 | +1.9 / +2.5 |
+| main | STABLE (23) | 17 | 8 | 6.2 | 17.6% | 35.3% | 26.3 | -7.8 / +1.1 |
+| r9 | STABLE | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 | +0.2 / -5.6 |
+| **final** | STABLE | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 | +0.2 / -5.6 |
+
+Edge counts (ALL): ≤1 s main 34 of 132 edges, r9 33 of 144, final 38 of 148; ≤2 s 50 / 46 / 50. Shared labels (63):
+median 7.15 -> 5.4 s, ≤1 s 27.0% -> 27.8%, ≤2 s 38.9% -> 36.5%.
+Owner 286/287 (17): main 15/17 FP4 5.35 / 20.0% / 30.0% / p90 18.7; r9 4.07 / 26.7% / 40.0% / 20.7;
+final 15/17 FP5 **3.59 / 30.0% / 43.3% / 20.7** (host-read median 3.0, ≤1 s 25%).
+Gates (final config): see PR comment / rebase_gates/r13 (all-flags-on run r12abc was bit-identical to r9).
+
+**Muse rule:** median better (ALL, STABLE, owner), recall +0.078, FP -24%, owner passes outright. ≤1 s: on
+SB ALL it is 24.3% vs 25.0% (percentage; absolute count 38 vs 34 is higher, the denominator grows
+by 16 edges from newly matched, clock-shifted labels); on shared labels 27.8% vs 27.0% holds; on STABLE
+11.8% vs 17.6% still fails (one edge of 16 shared labels, SN-1096 start). **Strictly: still not a pass on SB ALL/STABLE ≤1 s.**
 ## Experiment 16 — music-bed vote via YAMNet (2026-11-29, flag OFF)
 
 Question: many shows put a music bed under ads but not under talk. Can a
