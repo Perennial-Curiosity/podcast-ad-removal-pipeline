@@ -4776,6 +4776,30 @@ this host — but its result fails the decision rule on every
 condition, so the MERGE WITH CONDITIONS verdict does not hold.
 Follow-up comment posted to PR #5 2026-12-03 (comment 7371842452).
 
+## 63. Grok PR #5 post-merge fix head (489ed25) re-evaluated on repo data — DO NOT KEEP 2026-12-04
+
+PR #5 was merged 2026-12-04 (merge commit 8e5642e9) at head d6bd67f6 by owner decision. After the merge Grok pushed commit 489ed25 (2026-12-04 05:34 CST, EVAL_LOG Exp 15e) fixing three remaining SB-25 edge cases: Fix A `PAD_ANCHORED_GENERIC` (default ON — a sponsor whose label is a single dropped generic word gets it back as a variant when spoken within 60s of an unambiguous mention), Fix B `PAD_REFINE_TAIL_FROM_TARGET` (default ON — judge only the span that would actually be cut), Flag C `PAD_REFINE_SKIP_ORPHAN_ENDS` (opt-in — orphan windows vote but are not refine end targets). The owner chose to keep the merge and land the fix as a follow-up once independently re-tested. This entry is that re-test. Records: `sb_eval/ab/pr5_reeval2_2026-12-04/` (NOTE.md, `results/sb_pr5r2_base.json`, `results/sb_pr5r2.json`, `results/delta_analysis.txt`, `results/score_286_287_base.log`, `results/score_286_287_pr5.log`, `results/test_suite.log`).
+
+The first attempt halted at the execution-risk check on the cloned branch code (same as Dec 3); the owner approved executing this head 2026-12-04 08:54 CST and the run proceeded. The baseline was reproduced exactly first on all four paths (detector 0.757 (81/107), FP 37, median 4.8s, mean 13.2s, within-1s 26.5%, within-2s 38.3%, max 79.3s; detect-only 0.738/31; slot-flow 0.738/38; full 0.757/44). 286/287 baseline also exact (286 8/9, 601.8/673s, over-mark 41s, FP 0; 287 6/8, 464.0/531s, over-mark 147s, FP 2).
+
+SB 25-episode set, local 107-label set, head 489ed25 vs baseline:
+- Detector: recall 0.757 (81/107) → 0.748 (80/107), FP 37 → 37, median 4.8 → 5.3s, mean 13.2 → 15.0s, within-1s 26.5 → 25.0%, within-2s 38.3 → 35.6%, max 79.3 → 223.5s.
+- Detect-only: 0.738 (79/107) → 0.729 (78/107), FP 31 → 31, median 4.7 → 5.2s, within-1s 27.2 → 25.6%.
+- Slot-flow: 0.738 (79/107) → 0.720 (77/107), FP 38 → 38, median 4.7 → 5.2s, within-1s 27.2 → 25.3%.
+- Full: 0.757 (81/107) → 0.738 (79/107), FP 44 → 44, median 4.8 → 5.3s, within-1s 26.5 → 24.7%.
+
+Median is worse on all four paths (+0.5s) and within-1s is worse on all four paths, so the head fails the two gating conditions of the A/B decision rule on every path; recall is down 0.009–0.019 (inside the 0.02 allowance) and FP is flat. Max edge error 79.3 → 223.5s (unsub-ai-slop label 998.9–1113.8, start error 3.9 → 143.8s). Detector ≤1s edge count 43 → 40.
+
+The author's direction does NOT reproduce locally. Author (102-label harness): recall 66 → 72, FP 37 → 30, median 7.4 → 6.8s, ≤1s 25.0 → 21.5%. Local: recall down 1–2 labels, median worse on every path, ≤1s edge count down 43 → 40 (author claims 34 → 38). The harnesses measure different things (102 vs 107 labels, different anchoring); the local result is unambiguous on its own terms. The author's three Exp 15e edge cases do not exist as improvements on the local harness: case 1 (Huberman start +41.2s) — baseline start error already 0.2s; case 2 (Helix end +23.5s) — baseline end error already 0.4s; case 3 (SN 1096 end −5.5s) — worse locally (−0.9 → −5.5s; the +2.9s figure needs opt-in flag C). Delta: labels lost 5 / gained 4 (net 81 → 80); common-set edges better 67 / worse 46 / same 39. The negative-start block unsub-287 Progressive −0.4–53.3s persists; the 287 RIDGE false block persists and grew (77s → 92s). New sub-30s false blocks: 0 of 37. xpromo: 0 candidates. No 3-piece Bitwarden splits on either path in this round; SN 1099 instead lost an entire late ad (material block 8067.2–8397.2 gone).
+
+286/287 local truth is a wash on count (14/17 both sides) with composition changed: 286 lost NOBL (83.5% → 79.7%, below the 80% threshold; Got Junk still 0% in both — known M16 drift); 287 gained Leaf Filter 1571–1600 (79.0% → 100%); AG1 still missed in both. Over-mark worse on both episodes (41 → 49s, 147 → 190s). FP flat. The author's owner-truth claim (15/17, median 3.59s, ≤1s 30.0%) is NOT reproduced on local truth (14/17).
+
+Test suite: 93/93 effective (direct run 88 passed, 5 failed only on missing pytest fixtures `monkeypatch`/`tmp_path`; stub-fixture re-run passes all 5, including the new Fix B test and the MKL test). Author's 93/93 reproduced.
+
+FP 4→5 check — NOT confirmed: the PR head's own 287 blocks on the local download number 9, the last ending at 5016.9s; no block anywhere near the claimed 8148–8210. Same as Dec-3.
+
+Verdict: DO NOT KEEP this head as a follow-up. On this evidence the fix should not be landed as-is. Follow-up comment posted to PR #5 2026-12-04 (comment 7415503558). The merged #5 stays in main; the fix does not land.
+
 ## Earlier rejected ideas — one-line index
 
 These predate the test log and are covered in the README sections
