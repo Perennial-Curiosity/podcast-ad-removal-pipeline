@@ -1765,3 +1765,53 @@ losses are not snap: SN-1096 17-141 end 140->135 (end refine), Huberman how-to-a
 and owner 286/287 gets worse than r9 (median 4.07 -> 4.92). The flag is committed default-off for
 reproducibility; the head's behaviour is unchanged. Gates were not re-run for r10 (flag off = r9 gates).
 Stopped here per the agreed plan.
+
+### Experiment 15e — three SB-25 edge cases: root causes and fixes (2026-12-04)
+
+Final config = flags A + B on by default, C off (`PAD_ANCHORED_GENERIC`, `PAD_REFINE_TAIL_FROM_TARGET`
+default on, `=0` restores the old behaviour; `PAD_REFINE_SKIP_ORPHAN_ENDS=1` opt-in).
+
+1. **Huberman "accelerate learning", David + Lingo pod 489-623, start +41 s.** #5's `_usable_variants`
+   drops generic single tokens, and "David" (davidprotein.com) is a first-name stem, so only the 1
+   `davidprotein` mention survived (main keeps the label variant: 8 mentions). The David brand
+   segment shrank, the pod's heat-map block started at 500 instead of 489, was labelled Lingo and the
+   mention-span cap cut the start to 530. **Fix A:** a sponsor whose label is a single dropped generic
+   word gets the bare word back as a variant when it is spoken within 60 s of an unambiguous mention
+   of the same sponsor in this episode (>= 2 such mentions). No show/brand lists. Start error 41.2 -> 0.1 s.
+2. **Huberman "true happiness", Helix 1121-1264, end +23 s.** A refine target exists (1241.2, end of the
+   closing "helixleap.com slash huberman 27% off" sentence), but `_should_inward_refine_end` judged the
+   tail from the *last mention* (1234), a span containing that very CTA, so it was "ad-like" and the trim was
+   skipped (the extra `helixleap` auto-sponsor widened the block to 1280; main's was 1242). **Fix B:** judge
+   only the span that would be cut (target -> end). End error +23.5 -> +0.4 s.
+3. **Security Now 1096, 17-141, end 140 -> 135.** The label includes the network tag ("podcasts you
+   love from people you trust, this is TWiT") to 141. #5's brand-orphan window ends at the pause after the
+   last mention (134.9, main padded to 176.8) and refine used that synthetic window end as a target.
+   **Flag C:** orphan windows vote but are not refine end targets. End error -5.5 -> +2.9 s (main -0.9).
+   Not defaulted on: see below.
+
+**Leave-one-out on SB-25 ALL (102 labels), all three on = 74 / FP 28 / med 6.7 / ≤1s 24.3% / p90 47.3:**
+without A 72/30/6.9/22.2/44.2 (A: +2 labels, -2 FP, +2.1 pts ≤1 s -> keep on);
+without B 74/28/6.9/23.6/47.3 (B: median 6.9 -> 6.7, ≤1 s +0.7 -> keep on);
+without C 74/28/6.7/24.3/**44.1** (C fixes case 3 but p90 44.1 -> 47.3, ≤1 s unchanged -> keep off).
+
+**Final (A+B, C off) vs main and r9:**
+
+| config | set | matched | FP | median | ≤1s | ≤2s | p90 | signed start / end |
+|---|---|---|---|---|---|---|---|---|
+| main | ALL (102) | 66 | 37 | 7.4 | 25.0% | 37.9% | 44.1 | +1.5 / -1.9 |
+| r9 | ALL | 72 | 30 | 6.8 | 21.5% | 31.9% | 44.2 | +2.5 / +3.2 |
+| **final** | ALL | **74** | **28** | **6.7** | 24.3% | 33.8% | 44.1 | +1.9 / +2.5 |
+| main | STABLE (23) | 17 | 8 | 6.2 | 17.6% | 35.3% | 26.3 | -7.8 / +1.1 |
+| r9 | STABLE | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 | +0.2 / -5.6 |
+| **final** | STABLE | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 | +0.2 / -5.6 |
+
+Edge counts (ALL): ≤1 s main 34 of 132 edges, r9 33 of 144, final 38 of 148; ≤2 s 50 / 46 / 50. Shared labels (63):
+median 7.15 -> 5.4 s, ≤1 s 27.0% -> 27.8%, ≤2 s 38.9% -> 36.5%.
+Owner 286/287 (17): main 15/17 FP4 5.35 / 20.0% / 30.0% / p90 18.7; r9 4.07 / 26.7% / 40.0% / 20.7;
+final 15/17 FP5 **3.59 / 30.0% / 43.3% / 20.7** (host-read median 3.0, ≤1 s 25%).
+Gates (final config): see PR comment / rebase_gates/r13 (all-flags-on run r12abc was bit-identical to r9).
+
+**Muse rule:** median better (ALL, STABLE, owner), recall +0.078, FP -24%, owner passes outright. ≤1 s: on
+SB ALL it is 24.3% vs 25.0% (percentage; absolute count 38 vs 34 is higher, the denominator grows
+by 16 edges from newly matched, clock-shifted labels); on shared labels 27.8% vs 27.0% holds; on STABLE
+11.8% vs 17.6% still fails (one edge of 16 shared labels, SN-1096 start). **Strictly: still not a pass on SB ALL/STABLE ≤1 s.**
