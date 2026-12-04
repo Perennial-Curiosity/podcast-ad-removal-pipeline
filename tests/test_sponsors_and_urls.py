@@ -1298,3 +1298,45 @@ def test_fetch_yamnet_pins_the_evaluated_model():
     spec.loader.exec_module(fy)
     assert fy.URL.startswith("https://storage.googleapis.com/mediapipe-models/")
     assert len(fy.SHA256) == 64
+
+
+def test_bumper_straddle_snap_extends_ad_copy_and_trims_show_audio():
+    # Repeat run mostly inside the block at its start -> ad copy: cover it.
+    assert rp._bumper_straddle_snap([(100.0, 200.0, "x")], [(97.0, 130.0, 0.9)]) == [(97.0, 200.0, "x")]
+    # Run mostly outside the block before its start -> show bumper: trim.
+    assert rp._bumper_straddle_snap([(100.0, 200.0, "x")], [(80.0, 103.0, 0.9)]) == [(103.0, 200.0, "x")]
+    # Same at the end.
+    assert rp._bumper_straddle_snap([(100.0, 200.0)], [(170.0, 204.0, 0.9)]) == [(100.0, 204.0)]
+    assert rp._bumper_straddle_snap([(100.0, 200.0)], [(198.0, 230.0, 0.9)]) == [(100.0, 198.0)]
+    # A run wholly inside never truncates a pod; moves beyond the cap are ignored.
+    assert rp._bumper_straddle_snap([(100.0, 200.0)], [(120.0, 150.0, 0.9)]) == [(100.0, 200.0)]
+    assert rp._bumper_straddle_snap([(100.0, 200.0)], [(40.0, 130.0, 0.9)]) == [(100.0, 200.0)]
+    assert rp._bumper_straddle_snap([(100.0, 200.0)], [(90.0, 130.0, 0.9)]) == [(100.0, 200.0)]  # > 5 s cap
+
+
+def test_bumper_straddle_snap_respects_length_floor_and_ceiling():
+    # Trimming a 33 s block to 29 s would break the 30 s heat-map floor:
+    # pre-anchor edges are restored.
+    assert rp._bumper_straddle_snap([(100.0, 133.0)], [(80.0, 104.0, 0.9)]) == [(100.0, 133.0)]
+    # A block already under the floor (an edge spot) may grow ...
+    assert rp._bumper_straddle_snap([(0.0, 20.0)], [(15.0, 24.0, 0.9)]) == [(0.0, 24.0)]
+    # ... but never shrink further.
+    assert rp._bumper_straddle_snap([(0.0, 20.0)], [(-3.0, 1.0, 0.9)]) == [(0.0, 20.0)]
+    # Growing past MAX_AD_LEN would make M25 drop the block: restored.
+    L = rp.MAX_AD_LEN
+    assert rp._bumper_straddle_snap([(100.0, 98.0 + L)], [(97.0, 130.0, 0.9)]) == [(100.0, 98.0 + L)]
+
+
+def test_bumper_runs_find_a_repeated_sting():
+    import numpy as np
+    rng = np.random.default_rng(0)
+    # 120 s of 'speech-like' random spectra with one 6 s pattern repeated.
+    F = rng.normal(0, 2, (600, 48)).astype(np.float32)
+    sting = rng.normal(0, 2, (30, 48)).astype(np.float32)
+    F[100:130] = sting
+    F[400:430] = sting
+    F[500:560] = -8.0   # a silent stretch (sets the energy floor)
+    t, r, lag = rp._bumper_best_match(F, F, True)
+    runs = rp._bumper_refine(F, F, rp._bumper_diag_runs(t, r, lag), True)
+    spans = sorted((round(a), round(b)) for a, b, _ in runs)
+    assert (20, 26) in spans and (80, 86) in spans
