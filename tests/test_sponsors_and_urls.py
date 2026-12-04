@@ -1212,3 +1212,36 @@ def test_url_window_not_thrown_past_long_wordless_gap():
     url_t = [w[0] for w in ad if "bamboohr" in w[2].lower()][0]
     segs = rp._method_url(words, [(pre[-1][1], ad[0][0])], None)
     assert any(s <= url_t <= e for s, e, _ in segs), segs
+
+
+def test_anchored_generic_variant_reinstated_near_anchor():
+    # 'David' (davidprotein.com): the bare first name is dropped as generic,
+    # but spoken next to the unambiguous 'davidprotein' it is the brand.
+    words = []
+    t = 0.0
+    for tok in ("our sponsor david makes protein bars david bars are great "
+                "visit davidprotein dot com david again").split():
+        words.append((t, t + 0.3, tok)); t += 0.4
+    sp = [{"label": "David", "variants": {"davidprotein"}}]
+    rp._reinstate_anchored_generics(words, sp)
+    assert "david" in sp[0]["variants"] and sp[0].get("anchored_generic") == {"david"}
+    # no anchor mention -> nothing is added
+    sp2 = [{"label": "David", "variants": {"davidprotein"}}]
+    rp._reinstate_anchored_generics([(0.0, 0.3, "david"), (1.0, 1.3, "david")], sp2)
+    assert "david" not in sp2[0]["variants"]
+
+
+def test_refine_tail_judged_from_target_not_last_mention(monkeypatch):
+    # The closing CTA sits between the last mention and the refine target;
+    # judging the tail from the last mention called it ad-like and blocked
+    # the trim (Huberman Helix 1241 vs 1264). Judge only target -> end.
+    seen = []
+    monkeypatch.setattr(rp, "_should_inward_refine_end",
+                        lambda e, ev, *a, **k: seen.append(ev) or False)
+    monkeypatch.setattr(rp, "_block_ev_end", lambda *a, **k: 100.0)
+    rp._inward_refine_ends([(0.0, 160.0, "x:b")], [], [], [(0.0, 130.0)], [], [])
+    assert seen == [130.0]
+    monkeypatch.setattr(rp, "REFINE_TAIL_FROM_TARGET", False)
+    seen.clear()
+    rp._inward_refine_ends([(0.0, 160.0, "x:b")], [], [], [(0.0, 130.0)], [], [])
+    assert seen == [100.0]

@@ -104,6 +104,21 @@ POST_GROW_REFINE_ALL = os.environ.get("PAD_POST_GROW_REFINE_ALL") == "1"
 # End snap may not move an end inward unless a spoken sign-off justifies it.
 # PAD_SNAP_END_NO_INWARD=1.
 SNAP_END_NO_INWARD = os.environ.get("PAD_SNAP_END_NO_INWARD") == "1"
+# Edge-case fixes (Exp 15e). A and B are bug fixes, ON by default (PAD_...=0
+# restores the old behaviour); C is off by default (PAD_REFINE_SKIP_ORPHAN_ENDS=1).
+# A: a sponsor whose name is a generic word / first name ('David' for
+#    davidprotein.com) gets the bare name back as a variant when, in this
+#    episode, it is spoken within ANCHOR_GENERIC_WINDOW of an unambiguous
+#    mention of the same sponsor.
+ANCHORED_GENERIC = os.environ.get("PAD_ANCHORED_GENERIC", "1") != "0"
+ANCHOR_GENERIC_WINDOW = 60.0
+# B: the end-refine tail check judges only the span that would be cut
+#    (refine target -> end), not last mention -> end (which contains the
+#    closing CTA itself and so always looked ad-like).
+REFINE_TAIL_FROM_TARGET = os.environ.get("PAD_REFINE_TAIL_FROM_TARGET", "1") != "0"
+# C: brand-orphan windows are synthetic (padded / pause-snapped); they vote
+#    but are not used as end-refine targets.
+REFINE_SKIP_ORPHAN_ENDS = os.environ.get("PAD_REFINE_SKIP_ORPHAN_ENDS") == "1"
 # Produced edge spots (preroll/postroll) often run 15–30s, shorter
 # than a mid-roll host-read. Used only at episode edges.
 EDGE_MIN_AD_LEN = 15
@@ -2871,10 +2886,12 @@ def _inward_refine_ends(blocks, words, nw, edge_cands, listed_sponsors, sponsors
     out = []
     for s, e, l in blocks:
         ev_end = _block_ev_end(s, e, l, words, nw, listed_sponsors, sponsors)
-        if ev_end is None or not _should_inward_refine_end(e, ev_end, words, nw, l):
+        _ends0 = [ce for _, ce in edge_cands if ev_end <= ce <= e] if ev_end is not None else []
+        _tail_from = min(_ends0) if (_ends0 and REFINE_TAIL_FROM_TARGET) else ev_end
+        if ev_end is None or not _should_inward_refine_end(e, _tail_from, words, nw, l):
             out.append((s, e, l))
             continue
-        ends = [ce for _, ce in edge_cands if ev_end <= ce <= e]
+        ends = _ends0
         if ends:
             ne = min(ends)
         else:
@@ -3122,7 +3139,7 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     def _sanitize_sponsors(items):
         out = []
         for sp in items or []:
-            variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "")
+            variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "") | set(sp.get("anchored_generic") or ())
             if variants:
                 out.append({**sp, "variants": variants})
         return out
@@ -3134,6 +3151,8 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         sponsors = listed_sponsors + auto
     else:
         sponsors = listed_sponsors
+    if ANCHORED_GENERIC:
+        _reinstate_anchored_generics(words, sponsors)
 
     # Run each method independently, collecting (start, end, label, method)
     # Empty transcript: no detection is possible, and the chapter
@@ -3764,11 +3783,14 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     # always contains the mention span. Generic: no podcast, show,
     # or episode logic anywhere.
     edge_cands = []
+    edge_end_cands = []
     for cs, ce, cl, cm in candidates:
         if cm in ('cta', 'url'):
             lab = cl.lower()
             _, ce = _evidence_sentence_trim(words, nw, cs, ce, {lab, lab.replace(' ', '')})
         edge_cands.append((cs, ce))
+        if not (REFINE_SKIP_ORPHAN_ENDS and cm == 'brand-orphan'):
+            edge_end_cands.append((cs, ce))
     refined = []
     for s, e, l in blocks:
         _os, _oe = s, e
@@ -3806,8 +3828,9 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
             # long tail of show talk is trimmed even past 30s, so a
             # grown granola/SerpAPI end cannot sit 40–100s past the
             # sign-off.
-            ends = [ce for _, ce in edge_cands if ev_end <= ce <= e]
-            if ends and _should_inward_refine_end(e, ev_end, words, nw, l):
+            ends = [ce for _, ce in edge_end_cands if ev_end <= ce <= e]
+            _tail_from = min(ends) if (ends and REFINE_TAIL_FROM_TARGET) else ev_end
+            if ends and _should_inward_refine_end(e, _tail_from, words, nw, l):
                 ne = min(ends)
                 if ne != e:
                     log(f"  refine end '{l}': {e:.0f}s -> {ne:.0f}s")
@@ -3860,14 +3883,14 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     # re-trimming it here undid that and moved ~5s ends inward.
     if POST_GROW_REFINE_ALL:
         blocks = _inward_refine_ends(
-            sorted(blocks), words, nw, edge_cands, listed_sponsors, sponsors,
+            sorted(blocks), words, nw, edge_end_cands, listed_sponsors, sponsors,
             tag="post-grow refine end")
     else:
         _grown = [b for b in blocks
                   if not any(abs(b[1] - pe) <= 1.0 for pe in _pre_grow_ends)]
         _kept = [b for b in blocks if b not in _grown]
         blocks = _kept + _inward_refine_ends(
-            sorted(_grown), words, nw, edge_cands, listed_sponsors, sponsors,
+            sorted(_grown), words, nw, edge_end_cands, listed_sponsors, sponsors,
             tag="post-grow refine end")
     blocks = _extend_edge_through_leading_gap(sorted(blocks), words, nw)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
@@ -5362,7 +5385,7 @@ def _method_brand(words, sponsors, silences):
     nw = norm_words(words)
     results = []
     for sp in sponsors:
-        variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "")
+        variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "") | set(sp.get("anchored_generic") or ())
         if not variants:
             continue
         hits = find_mentions(nw, variants)
@@ -5393,7 +5416,7 @@ def _method_brand_orphan(words, sponsors, silences):
     pauses = get_pauses(words, silences)
     results = []
     for sp in sponsors:
-        variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "")
+        variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "") | set(sp.get("anchored_generic") or ())
         if not variants:
             continue
         hits = find_mentions(nw, variants)
@@ -5470,7 +5493,7 @@ def _method_cluster(words, sponsors, silences):
     nw = norm_words(words)
     results = []
     for sp in sponsors:
-        variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "")
+        variants = _usable_variants(sp.get("variants") or set(), sp.get("label") or "") | set(sp.get("anchored_generic") or ())
         if not variants:
             continue
         hits = find_mentions(nw, variants)
@@ -6328,6 +6351,34 @@ def _popular_variant_stems():
         for v in pb.get("variants") or []:
             stems.add(re.sub(r"[^a-z0-9]", "", v.lower()))
     return stems
+
+
+def _reinstate_anchored_generics(words, sponsors):
+    """Flag A (PAD_ANCHORED_GENERIC). In place: for a sponsor whose label is
+    a single generic word dropped by _usable_variants (e.g. 'David' for
+    davidprotein.com), add the bare name as a variant when it is spoken
+    within ANCHOR_GENERIC_WINDOW seconds of an unambiguous mention of the
+    same sponsor in this episode. Generic: no show/brand lists."""
+    if not words:
+        return
+    nw = norm_words(words)
+    for sp in sponsors:
+        lab = re.sub(r"[^a-z0-9]", "", (sp.get("label") or "").split(":")[-1].lower())
+        if len(lab) < 3 or " " in (sp.get("label") or "").strip():
+            continue
+        variants = set(sp.get("variants") or ())
+        if lab in variants or _usable_variants({lab}, ""):
+            continue
+        anchor = [words[h][0] for h in find_mentions(nw, variants)] if variants else []
+        if not anchor:
+            continue
+        gen = [words[i][0] for i in range(len(nw)) if _boundary_match(lab, nw[i])]
+        near = [t for t in gen if any(abs(t - a) <= ANCHOR_GENERIC_WINDOW for a in anchor)]
+        if len(near) >= 2:
+            sp["variants"] = variants | {lab}
+            sp["anchored_generic"] = {lab}
+            log(f"  anchored generic variant '{lab}' for '{sp.get('label')}' "
+                f"({len(near)} mentions near {len(anchor)} anchors)")
 
 
 def _usable_variants(variants, label=""):
