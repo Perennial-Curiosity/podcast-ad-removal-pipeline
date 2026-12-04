@@ -6836,22 +6836,6 @@ def _usable_variants(variants, label=""):
     """Drop generic single-token stems unless they are a known brand."""
     popular = _popular_variant_stems()
     lab = re.sub(r"[^a-z0-9]", "", (label or "").split(":")[-1].lower())
-    # FIX1 (2026-12-04): a stem that is a word of the sponsor's own label
-    # is never dropped — e.g. "material"/"security" for "Material Security".
-    # The drop rule exists for generic words showing up as URL fragments;
-    # a sponsor's own name stem is the thing being searched for, not noise.
-    # Narrowed (revised 2026-12-04 after the literal form broke two tests):
-    # the exemption applies only when the sponsor ALSO has a distinctive
-    # multi-part identifier (a dotted or multi-word variant). A bare stem
-    # that is the sponsor's ONLY variant ("made", "john", "david") stays
-    # dropped — it is a truncated fragment that would mention-match for
-    # minutes (see test_generic_oracle_stems_are_dropped and
-    # test_generic_made_mentions_do_not_span_the_episode). Single generic
-    # names are reinstated near an anchor by _reinstate_anchored_generics.
-    label_tokens = set(
-        re.split(r"[^a-z0-9]+", (label or "").split(":")[-1].lower())) - {""}
-    has_distinctive = any("." in (v or "") or len((v or "").split()) >= 2
-                          for v in variants or [])
     out = set()
     for v in variants or []:
         v = (v or "").strip().lower()
@@ -6864,9 +6848,6 @@ def _usable_variants(variants, label=""):
         if not stem:
             continue
         if stem in popular or lab in popular:
-            out.add(v)
-            continue
-        if has_distinctive and stem in label_tokens:
             out.add(v)
             continue
         if (stem in _COMMON_VARIANT_STEMS or stem in _GENERIC_STEMS
