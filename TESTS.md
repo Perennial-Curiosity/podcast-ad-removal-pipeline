@@ -4800,6 +4800,19 @@ FP 4→5 check — NOT confirmed: the PR head's own 287 blocks on the local down
 
 Verdict: DO NOT KEEP this head as a follow-up. On this evidence the fix should not be landed as-is. Follow-up comment posted to PR #5 2026-12-04 (comment 7415503558). The merged #5 stays in main; the fix does not land.
 
+## 64. Live pipeline re-baselined on merged main (08e3775e) — WORSE on SB, wash on 286/287, tests up 2026-12-04
+
+After the owner directed merging PR #5, its fix (PR #10), #6 (PR #11) and #8 (PR #12), the live pipeline was still the pre-#5 code and the frozen baselines no longer described main. The live code was pulled up to main tip 08e3775e and the baselines re-measured. Records: `sb_eval/ab/rebaseline_2026-12-04/` (NOTE.md, `results/sb_rebase.json`, `results/sb_rebase_run.log`, `results/score_286_287_rebase.log`, `results/delta_analysis.txt`, `results/test_suite.log`, `results/test_stub.log`).
+
+The pre-merge live pipeline was backed up first (`tmp/live_backup_pre_rebaseline_2026-12-04/` with MANIFEST.md5 — the rollback point), then main's pipeline files were copied in from the repo-mirror (which already matched main), including the new `pipeline/fetch_yamnet.py`. Live run_pipeline.py is now blob `7afb4e2a…` (10,181 lines), byte-identical to main; all other pipeline files matched their pre-merge md5s. The new code imports cleanly; MUSICBED_VOTE and BUMPER_ANCHOR are both off by default; the music-bed vote is a logged no-op without a YAMNet model; the 489ed25 flags are present (A and B default ON, C default OFF).
+
+New frozen baselines (these REPLACE the old ones):
+- SB 25-episode set, 107 labels — detector: recall 0.757 (81/107) → **0.748 (80/107)**, FP 37 → 37, median 4.8 → **5.3s**, mean 13.2 → 15.0s, within-1s 26.5 → **25.0%**, within-2s 38.3 → 35.6%, max 79.3 → **223.5s**. Detect-only: 0.738 (79/107) → 0.729 (78/107), FP 31 → 31, median 4.7 → 5.2s. Slot-flow: 0.738 (79/107) → 0.720 (77/107), FP 38 → 38, median 4.7 → 5.2s. Full: 0.757 (81/107) → 0.738 (79/107), FP 44 → 44, median 4.8 → 5.3s.
+- 286/287 local truth: 286 8/9 → **7/9** (601.8 → 600.8/673s, over-mark 41 → 49s, FP 0); 287 6/8 → **7/8** (464.0 → 476.4/531s, over-mark 147 → 190s, FP 2). Total 14/17 on both sides.
+- Test suite: **103/103 effective** (94 direct + 9 stub; the 9 direct failures are all fixture/environment limits, none an assertion failure), up from 93/93 — all 10 new tests pass (5 music-bed, 3 bumper, 2 DAI).
+
+Verdict: the merged stack is WORSE than the old frozen baselines on the SB set (median worse on all four paths, within-1s worse on all four, recall down 1–2 labels, FP flat, max edge error 79.3 → 223.5s) and a wash on 286/287 count with worse over-mark on both episodes. Consistency check: the new SB and 286/287 numbers are identical to the Dec-4 489ed25 head measurement (labels lost 5 / gained 4, same episodes) — expected, because both new flags are off by default and no YAMNet model exists on this host, so #6 and #8 contribute nothing to this harness; the regression is entirely the #5 + fix code already measured in entry 63. Their effect is unmeasured here, not zero. Caveats: the 286/287 scoring session lost its confirmed final result to a runtime restart, but the log already held both SUMMARY lines and the process had exited, so the numbers were read from the log, not re-run; `mutagen` (chapter method) and `python_speech_features` (voice) are absent on this host, same as the Dec-4 runs, benign.
+
 ## Earlier rejected ideas — one-line index
 
 These predate the test log and are covered in the README sections
