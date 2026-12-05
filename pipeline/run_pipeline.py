@@ -338,6 +338,27 @@ def _soundchange_hop_from_env(raw=None):
 
 
 SOUNDCHANGE_HOP = _soundchange_hop_from_env()
+
+
+def _env_float(name, default=None):
+    try:
+        v = os.environ.get(name)
+        return float(v) if v not in (None, "") else default
+    except ValueError:
+        return default
+
+
+# Exp 21d (OFF by default): gated sound-change snap. With
+# PAD_SOUNDCHANGE_SNAP_GATE=1 an edge is left alone when it already sits on
+# a pause: inside (or within SOUNDCHANGE_GATE_TOL_S of) an inter-word gap of
+# at least SOUNDCHANGE_GATE_GAP_S, or of a detected silence. Exp 21c showed
+# the snap pulling such edges (main within 0.2 s) 1.7-3.2 s onto mid-read
+# loudness changes and pod seams. PAD_SOUNDCHANGE_SNAP_MAXMOVE caps how far
+# any snap may move an edge (unset = no cap, the original behaviour).
+SOUNDCHANGE_SNAP_GATE = os.environ.get("PAD_SOUNDCHANGE_SNAP_GATE") == "1"
+SOUNDCHANGE_GATE_GAP_S = _env_float("PAD_SOUNDCHANGE_GATE_GAP", 0.5)
+SOUNDCHANGE_GATE_TOL_S = _env_float("PAD_SOUNDCHANGE_GATE_TOL", 0.1)
+SOUNDCHANGE_SNAP_MAXMOVE = _env_float("PAD_SOUNDCHANGE_SNAP_MAXMOVE", None)
 # Sound-change start trim (Experiment 17b, OFF by default;
 # PAD_SOUNDCHANGE_TRIM=1). A block whose text-based start runs into
 # show talk is trimmed to a very strong change-point (episode top
@@ -4128,6 +4149,7 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
             _sc_curve = None
         if _sc_curve is not None and SOUNDCHANGE_SNAP:
             blocks = _soundchange_snap_edges(sorted(blocks), mp3_path, curve=_sc_curve,
+                                                 silences=silences,
                                                  words=words, nw=nw, sponsors=sponsors)
         if _sc_curve is not None and SOUNDCHANGE_TRIM:
             blocks = _soundchange_trim_starts(sorted(blocks), _sc_curve, words, nw, sponsors)
@@ -6549,7 +6571,23 @@ def _soundchange_curve(feats):
     return c
 
 
-def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, sponsors=None):
+def _soundchange_edge_on_pause(t, gap_lo, gap_hi, silences, min_gap, tol):
+    """True when time t is inside (or within tol of) an inter-word gap of
+    at least min_gap seconds or a silence interval (SOUNDCHANGE_SNAP_GATE)."""
+    import bisect
+    if gap_lo is not None and len(gap_lo):
+        k = bisect.bisect_right(gap_lo, t + tol)
+        for j in range(max(0, k - 3), k):
+            if gap_hi[j] - gap_lo[j] >= min_gap and gap_lo[j] - tol <= t <= gap_hi[j] + tol:
+                return True
+    for a, b in (silences or []):
+        if a - tol <= t <= b + tol:
+            return True
+    return False
+
+
+def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, sponsors=None,
+                            silences=None):
     """Move each block edge to the nearest strong change-point peak
     (inward within SOUNDCHANGE_SNAP_S, outward within
     SOUNDCHANGE_SNAP_OUT_S; see SOUNDCHANGE_SNAP). Never moves an
@@ -6572,6 +6610,17 @@ def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, s
     th = np.percentile(c, SOUNDCHANGE_PCT)
 
     guard = SOUNDCHANGE_PODGUARD and words is not None
+    gate = SOUNDCHANGE_SNAP_GATE
+    gap_lo = gap_hi = None
+    if gate and words:
+        ws = sorted((float(w[0]), float(w[1])) for w in words)
+        gl, gh = [], []
+        for (a0, a1), (b0, _b1) in zip(ws, ws[1:]):
+            if b0 > a1:
+                gl.append(a1)
+                gh.append(b0)
+        gap_lo, gap_hi = gl, gh
+    maxmove = SOUNDCHANGE_SNAP_MAXMOVE
     variants = [v for sp in (sponsors or []) for v in sp.get('variants', [])]
 
     def adish(t0, t1):
@@ -6593,7 +6642,13 @@ def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, s
                             or (side == "end" and j * hop < t - 0.5 and adish(j * hop, t)))]
         if not cand:
             return t
-        return float(min(cand, key=lambda j: abs(j * hop - t)) * hop)
+        if gate and _soundchange_edge_on_pause(t, gap_lo, gap_hi, silences,
+                                               SOUNDCHANGE_GATE_GAP_S, SOUNDCHANGE_GATE_TOL_S):
+            return t
+        best = min(cand, key=lambda j: abs(j * hop - t))
+        if maxmove is not None and abs(best * hop - t) > maxmove:
+            return t
+        return float(best * hop)
 
     out = []
     for i, (s, e, l) in enumerate(blocks):

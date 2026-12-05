@@ -1528,3 +1528,45 @@ def test_soundchange_snap_and_trim_land_between_seconds(monkeypatch):
     talk = [(300.0 + i, 300.6 + i, "and that was our story today") for i in range(0, 18, 2)]
     out = rp._soundchange_trim_starts([(300.0, 400.0, "acme")], c2, talk, rp.norm_words(talk), [])
     assert out[0][0] == 318.75
+
+
+def test_soundchange_snap_gate_keeps_edges_on_a_pause(monkeypatch):
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    c[302] = 5.0  # strong change 2 s inside the start edge
+    # words with a 0.8 s gap at 299.6-300.4 (the current start sits in it)
+    words = [(290.0 + i * 0.4, 290.3 + i * 0.4, "talk") for i in range(24)]  # to ~299.6
+    words += [(300.4 + i * 0.4, 300.7 + i * 0.4, "ad") for i in range(200)]
+    nw = rp.norm_words(words)
+    blk = [(300.0, 400.0, "acme")]
+    # gate off: original behaviour, the edge snaps to 302
+    assert rp._soundchange_snap_edges(blk, None, curve=c, words=words, nw=nw)[0][0] == 302.0
+    monkeypatch.setattr(rp, "SOUNDCHANGE_SNAP_GATE", True)
+    # gate on: the edge already sits in a >=0.5 s word gap, so it stays
+    assert rp._soundchange_snap_edges(blk, None, curve=c, words=words, nw=nw)[0][0] == 300.0
+    # an edge mid-speech (no gap, no silence) may still move
+    blk2 = [(301.0, 400.0, "acme")]
+    words2 = [(290.0 + i * 0.3, 290.3 + i * 0.3, "w") for i in range(400)]
+    out = rp._soundchange_snap_edges(blk2, None, curve=c, words=words2, nw=rp.norm_words(words2))
+    assert out[0][0] == 302.0
+    # a detected silence also anchors the edge
+    out = rp._soundchange_snap_edges(blk2, None, curve=c, words=words2, nw=rp.norm_words(words2),
+                                     silences=[(300.5, 301.5)])
+    assert out[0][0] == 301.0
+
+
+def test_soundchange_snap_maxmove_cap(monkeypatch):
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    c[303] = 5.0
+    assert rp._soundchange_snap_edges([(300.0, 400.0, "a")], None, curve=c)[0][0] == 303.0
+    monkeypatch.setattr(rp, "SOUNDCHANGE_SNAP_MAXMOVE", 1.5)
+    assert rp._soundchange_snap_edges([(300.0, 400.0, "a")], None, curve=c)[0][0] == 300.0
+    assert rp._soundchange_snap_edges([(302.0, 400.0, "a")], None, curve=c)[0][0] == 303.0
+
+
+def test_soundchange_gate_defaults_off():
+    assert rp.SOUNDCHANGE_SNAP_GATE is False and rp.SOUNDCHANGE_SNAP_MAXMOVE is None
+    assert rp._env_float("PAD_DOES_NOT_EXIST", 0.5) == 0.5
