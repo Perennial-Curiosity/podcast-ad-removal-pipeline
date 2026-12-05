@@ -2586,6 +2586,86 @@ lands 1–2 s from the word-level edge the baseline already found. A sub-second 
 first thing to try; the flags stay off until that is measured. The branch is safe to merge as dormant code
 because flag-off output is byte-identical to main.
 
+### Experiment 21c — sub-second change-point grid (`PAD_SOUNDCHANGE_HOP`, 2026-12-05)
+
+Question: Exp 21b blamed the 1 s feature grid for the ≤1 s collapse (snapped
+edges can only land on a whole second). This entry puts the curve on a
+sub-second grid behind `PAD_SOUNDCHANGE_HOP` (default unset = 1.0 s, the
+original behaviour). Accepted hops are 1/K for K in {1, 2, 4, 5, 10}
+(a feature block is a whole number of 10 ms frames). 0.25 s and 0.5 s
+were measured. Baseline is current main (`7362fb9` = `h_off`).
+
+**Flag-off identity.** `run_sb.py` on all 24 cached SponsorBlock
+transcripts: `h_off` (this branch, no `PAD_*`) is byte-identical to
+`p13_main` on 24/24 JSON files. `h1_snap` (`PAD_SOUNDCHANGE_SNAP=1`, hop
+unset) is byte-identical to the Exp 21b 1 s snap run on 24/24. No
+Whisper. Unit tests: 126 pass (main 113; +9 sound-change/pod from #13,
++4 hop tests).
+
+**SponsorBlock-25** (24 episodes, 102 labels). Within-1 s is on the
+0.1 s-rounded per-edge errors used by `sb_score.py`.
+
+| config | found / 102 | FP | median | ≤1 s | ≤2 s | p90 | A/B vs main |
+|---|---|---|---|---|---|---|---|
+| main = flags off | 74 | 28 | 6.7 | 24.3% | 33.8% | 44.1 | – |
+| SNAP, hop 1.0 (Exp 21b) | 72 | 30 | 6.6 | 13.9% | 30.6% | 43.8 | FAIL (≤1 s) |
+| SNAP, hop 0.5 | 74 | 28 | 6.1 | 16.9% | 30.4% | 44.2 | FAIL (≤1 s −7.4 pt) |
+| SNAP, hop 0.25 | 75 | 27 | 6.5 | 16.7% | 30.7% | 43.6 | FAIL (≤1 s −7.6 pt) |
+| SNAP+TRIM, hop 0.25 | 75 | 27 | 6.5 | 16.7% | 30.7% | 43.6 | FAIL (identical to SNAP) |
+| + PODGUARD, hop 0.25 | 75 | 27 | 6.1 | 15.3% | 26.7% | 44.0 | FAIL (≤1 s −9.0 pt) |
+| + POD_MERGE, hop 0.25 | 76 | 31 | 5.7 | 15.8% | 27.0% | 43.8 | FAIL (≤1 s, FP +11%) |
+| + PODGUARD, hop 0.5 | 74 | 28 | 6.1 | 15.5% | 27.7% | 44.3 | FAIL (≤1 s −8.8 pt) |
+
+Stable-5 (23 labels, 17 found by every config except as noted):
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 |
+|---|---|---|---|---|---|---|
+| flags off | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| SNAP 0.25 / +TRIM 0.25 / SNAP 0.5 | 17 | 6 | 5.2 / 5.2 / 5.0 | 11.8% | 26.5% | 32.6 |
+| + PODGUARD 0.25 | 17 | 6 | 4.8 | 11.8% | 26.5% | 32.6 |
+| + POD_MERGE 0.25 | 17 | 7 | 4.8 | 11.8% | 26.5% | 37.9 |
+| + PODGUARD 0.5 | 17 | 6 | 5.2 | 11.8% | 26.5% | 32.6 |
+
+On labels found by both sides (74 for hop 0.25 SNAP; rounded errors):
+≤1 s falls from 25.7% to 16.9% (SNAP 0.25) / 17.6% (SNAP 0.5) / 15.5%
+(PODGUARD 0.25). The all-24 drop is not dilution.
+
+Moved-edge diagnosis (shared labels, start and end counted separately):
+SNAP hop 0.25 moved 92 edges, 34 closer and 58 farther, and of the
+already-within-1 s edges it lost 18 and gained 5. The 1 s SNAP (Exp 21b)
+was 86 moved, 33 closer / 53 farther, lost 19 / gained 3. Typical losses
+are edges main already had within 0.2 s (Huberman starts at 2767.6,
+926.0, 2930.1, 5989.1, 488.8) that the snap pulled 1.7–3.2 s away to a
+nearby strong peak. The finer grid recovered some of the 1 s damage
+(≤1 s 13.9 → 16.7) but most of the collapse remains, so the grid was
+not the cause.
+
+**Owner truth, Unsubscribe 286/287 (17 ads):**
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 | A/B vs main |
+|---|---|---|---|---|---|---|---|
+| main = flags off | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.7 | – |
+| SNAP 1.0 (Exp 21b) | 15/17 | 5 | 4.43 | 20.0% | 36.7% | 20.5 | FAIL |
+| SNAP / +TRIM, hop 0.25 | 15/17 | 5 | 3.59 | 26.7% | 43.3% | 20.6 | FAIL (≤1 s −3.3 pt; median holds) |
+| + PODGUARD / + POD_MERGE, hop 0.25 | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.6 | FAIL strictly (median does not improve; ≤1 s holds) |
+| SNAP, hop 0.5 | 15/17 | 5 | 3.59 | 26.7% | 43.3% | 20.6 | FAIL (≤1 s) |
+| + PODGUARD, hop 0.5 | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.6 | FAIL strictly (median does not improve; ≤1 s holds) |
+
+**Verdict.** No combination passes the A/B rule on SB all-24. The 0.25 s
+and 0.5 s hops help relative to the 1 s snap but still lose 7–9 points
+of ≤1 s. The real failure mode is that a strong change-point near an
+already-good pause/text edge is often the wrong event (a mid-read
+loudness change, a seam inside a pod, a music-bed entrance), and the
+snap is allowed to override a 0.2 s edge with a 2 s one. A finer grid
+just lets it land more precisely on the wrong peak.
+
+The flags stay off. The branch remains safe to merge as dormant code
+because flag-off (and hop-unset SNAP) output is byte-identical to the
+previous measurements. A next experiment, if wanted, is a *gated* snap:
+only move an edge when the current placement is not already near a
+pause or within ~1 s of a word boundary, so already-good edges are left
+alone. That is not measured here.
+
 ## Experiment 23 — port leftover PR #1 / PR #4 behaviour onto main (2026-12-04, flags OFF)
 
 PRs #1 (`blab-validation`) and #4 (`fix/p1-bugs`) were opened in November, before
