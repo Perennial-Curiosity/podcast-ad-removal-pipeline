@@ -2529,3 +2529,108 @@ Why the DAI numbers and entry 19 differ:
 - Security Now 1101: only 6 detector-regression intervals. It is not owner truth and was not used.
 
 Scripts and outputs: `eval/owner_ab/`.
+
+## Experiment 23 — port leftover PR #1 / PR #4 behaviour onto main (2026-12-04, flags OFF)
+
+PRs #1 (`blab-validation`) and #4 (`fix/p1-bugs`) were opened in November, before
+the mutual-review workflow, and sat unmerged about a month behind main. This
+entry is the line-by-line comparison against main tip `f10e01d` and the port of
+what was still missing. Detection and parser behaviour that is not already on
+main sits behind flags that default off. Non-detection work that would fight
+main's later checkpoint / crash-cap / resume path is documented and not ported.
+
+### Already on main (not ported)
+
+PR #1 eval harness (`eval/score_segments.py`, `eval/run_blab_eval.py`,
+`eval/regression_ab.py`, `eval/README.md`, `eval/results/*`): main has the same
+files. `regression_ab.py` and the four `eval/results/` write-ups are identical
+to #1. `score_segments.py` on main is a later superset (coverage matching,
+edge-error metrics, generic GT loader — commit `8ca7db6`). `run_blab_eval.py` on
+main already handles 5-tuple blocks via `_span`. The README and `.gitignore`
+on main are supersets of #1.
+
+PR #1 detector pieces already on main:
+- `OPEN_CUES` entries `"our good friends at"` / `"good friends at"`
+  (`pipeline/run_pipeline.py` ~472).
+- YouTube-style show-notes sponsor extraction, including unknown TLDs such as
+  `bitbox.swiss`: `_sponsors_from_ad_context_urls` (~956) and `_SPONSOR_TLD_RE`
+  (includes `swiss`). Production and eval share one parser.
+
+PR #4 pieces already on main (often under different names, and more complete
+than #4's incomplete patch):
+- TLD consolidation: shared `URL_TLDS` (includes `"me"`) used by
+  `extract_sponsors`, `find_url_positions`, and the cluster-anchor check;
+  `split_rescue._TLDS` and `transcript_diff.TRIM_TLDS` are documented as
+  equal to that set. #4's new `pipeline/tlds.py` omitted `"me"` and never
+  wired `find_url_positions`.
+- File locking: `state_lock()` / `save_state()` take an exclusive `fcntl.flock`
+  (M28/M29). #4 imported `fcntl` but never called `flock`.
+- Download HTTP / ffprobe checks: `download()` classifies retryable HTTP
+  errors, verifies a sidecar, and will not trust a legacy file on ffprobe
+  duration alone. #4 imported `urllib.error` but did not implement the checks.
+- The heat-map "end-time ceil" fix was also only a claimed title item in #4
+  (`import math`, never used). Main votes `range(int(s), int(e) + 1)`. That
+  disagrees with `range(int(s), ceil(e))` only when `e` is an integer, which
+  would change detection, so it is not ported.
+
+### Not ported, with reason
+
+`cleanup_work_dir` (delete `original.mp3`, chunk transcripts, the `B/` second
+download, and an empty work dir on any `process_episode` exception). Main now
+has `--resume` / `checkpoint.json` and a `PROCESS_MAX_CRASHES` cap
+(`_record_process_crash`). Wiping the work dir on a crash would throw away a
+resumable A transcript and force a re-download of both copies. Not ported.
+
+### Ported, flags default off
+
+- `PAD_DUP_EVIDENCE_GATE=1`: `_span_has_ad_evidence` on `find_duplicate_segments`.
+  A verbatim-repeat cluster may vote only if its span carries a spoken URL,
+  promo/CTA wording, an opening cue, or a description-sponsor mention. Without
+  the gate, interview pet-phrase repeats match the 8-word shingle rule
+  (BLAB `iICjXqb-jmI`: 6 of 7 false-positive blocks).
+- `PAD_PROMO_CODE_CTA=1`: wider lead-ins (`using` / `with` / `use the code X`),
+  a 20 s floor for `code-` CTA blocks (BLAB `1mYpuu5Wcjw` BetUS 20–30 s spots),
+  and a bounded `[anchor-45 s, anchor+15 s]` fallback when cue/pause expansion
+  fails (BLAB `1m1ye7pTgs0`). Stopwords and long `-ing`/`-ed` participles are
+  rejected (the SN 1103 A/B that caught 4 false positives from a looser pattern
+  is preserved).
+- `PAD_ET_PARSE_ITEMS=1`: ElementTree `parse_items` with regex fallback. #4's
+  version re-serialised each `<item>` with `ET.tostring()`, which rewrites
+  namespace prefixes (`psc:` → `ns0:`) and silently dropped `rss_chapters`.
+  This port slices the raw `<item>` bodies the same way the regex parser does
+  and keeps main's `transcript_tags` plus the 2026-11-11 transcript-rule
+  comment. Ill-formed XML or an item-count mismatch falls back to the regex
+  parser. Flag off is main's regex parser unchanged.
+
+### Parity and tests
+
+Feed-parser parity (`eval/feed_parser_parity.py`): regex and ElementTree
+returned identical items and fields on 13 feeds (the live Security Now and
+Unsubscribe feeds plus 10 cached dataset feeds and the Unsubscribe owner-eval
+feed). Unit tests: 113 passed (main 103 + 10 in `tests/test_legacy_port.py`),
+including flag-off pins of main's promo-code and duplicate behaviour.
+
+### Flag-off identity vs main (SponsorBlock-25, cached transcripts, no Whisper)
+
+`detect_ad_blocks` on the 24 cached SB-25 transcripts in `/workspace/sb25/ep`
+(Unsubscribe 287 audio is unavailable, same as earlier rounds): flag-off
+output is byte-identical to main on all 24 episodes (102 labels).
+
+### Flags-on, informational only (not a keep/drop A/B for landing default-on)
+
+Both detection flags on, same 24 cached transcripts, 102 labels:
+
+| set | ads found | false blocks | median | within 1 s | within 2 s | p90 |
+|---|---|---|---|---|---|---|
+| flag off = main | 74 | 28 | 6.7 s | 24.3% | 33.8% | 44.1 s |
+| both flags on | 74 | 24 | 6.1 s | 24.3% | 33.8% | 44.1 s |
+
+Recall holds, false blocks 28 → 24, median 6.7 → 6.1 s, within 1 s / 2 s / p90
+hold. On the 74 shared labels: median 6.7 → 6.15 s, within 1 s 25.7% holds.
+On the stable-5 episodes (23 labels / 17 matched): recall and edges identical,
+false blocks 6 → 5. Ten episodes differ; the four dropped blocks are
+duplicate/reverb or duplicate/url votes that no longer pass the evidence gate
+(e.g. Acquired Seinfeld 234–283, two Unsubscribe AI-slop fragments, SN 1102
+"shell"). Remaining diffs are small edge moves where a `code-` CTA now
+contributes a vote. This is not a request to default the flags on; it is the
+score of the ported behaviour for Muse's review.
