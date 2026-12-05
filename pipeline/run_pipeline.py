@@ -300,6 +300,75 @@ MUSICBED_ALIGN_S = 20.0
 # Throughline, have drier ads than content and switch it off).
 MUSICBED_MIN_LIFT = 0.25
 _MUSICBED_AUDIO_METHODS = ('voice', 'reverb', 'duplicate', 'wordless', 'musicbed')
+# Sound-change edge snap (Experiment 17, OFF by default;
+# PAD_SOUNDCHANGE_SNAP=1). Per-second log-mel statistics (40 bands mean
+# and std + loudness + flatness; numpy only, no model, ~1-2 CPU-s per
+# audio hour plus the shared ffmpeg decode), standardized per episode
+# and reduced to 24 PCA dims. A change-point score compares the 4 s
+# before and after each second. A final block edge moves to the nearest
+# local change-point peak (inward within SOUNDCHANGE_SNAP_S, outward
+# within SOUNDCHANGE_SNAP_OUT_S) that is in the
+# episode's top (100 - SOUNDCHANGE_PCT)% -- a produced spot or a DAI
+# splice changes the sound abruptly, so the strongest nearby change is
+# usually the true edge. Edges with no strong change nearby are left
+# alone. DAI-diff: change peaks sit within 2 s of 62% of real ad starts
+# and 60% of ends (chance 4%).
+SOUNDCHANGE_SNAP = os.environ.get("PAD_SOUNDCHANGE_SNAP") == "1"
+SOUNDCHANGE_SNAP_S = 10       # inward search (shrinking a block)
+SOUNDCHANGE_SNAP_OUT_S = 5    # outward search (growing a block)
+SOUNDCHANGE_PCT = 95.0
+SOUNDCHANGE_W = 4
+SOUNDCHANGE_DIMS = 24
+# Exp 21c (OFF by default): PAD_SOUNDCHANGE_HOP=0.25 builds the change-point
+# curve on a sub-second grid (one feature block per hop instead of per
+# second) so snapped / trimmed edges can land between whole seconds. Only
+# hops of 1/K for K in {1, 2, 4, 5, 10} are accepted (a block is a whole
+# number of 10 ms frames); anything else, or unset, means 1.0 s, which is
+# the original behaviour.
+def _soundchange_hop_from_env(raw=None):
+    raw = os.environ.get("PAD_SOUNDCHANGE_HOP") if raw is None else raw
+    try:
+        h = float(raw)
+        k = round(1.0 / h)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 1.0
+    if k in (1, 2, 4, 5, 10) and abs(1.0 / h - k) < 1e-6:
+        return 1.0 / k
+    return 1.0
+
+
+SOUNDCHANGE_HOP = _soundchange_hop_from_env()
+# Sound-change start trim (Experiment 17b, OFF by default;
+# PAD_SOUNDCHANGE_TRIM=1). A block whose text-based start runs into
+# show talk is trimmed to a very strong change-point (episode top
+# 100 - SOUNDCHANGE_TRIM_PCT %) inside its first SOUNDCHANGE_TRIM_S
+# seconds, but only when the trimmed-off part has no ad-text evidence
+# (no URL, sponsor name, promo phrase or opening cue), so host-read and
+# same-fill ads that run up to an inserted slot are kept. Ends are not
+# trimmed (no gain in Experiment 17b).
+SOUNDCHANGE_TRIM = os.environ.get("PAD_SOUNDCHANGE_TRIM") == "1"
+# Exp 20: never snap an edge *inward* when the stretch it would cut off
+# carries ad-text evidence (the change point is then most likely the seam
+# between two ads of the same break, not the ad/content boundary).
+SOUNDCHANGE_PODGUARD = os.environ.get("PAD_SOUNDCHANGE_PODGUARD") == "1"
+# Exp 20: ad breaks are pods. Promote single-vote URL suspects that sit
+# next to an accepted block (or next to a URL suspect for another brand)
+# and merge neighbouring ad blocks whose gap is tiny or reads as an ad.
+POD_MERGE = os.environ.get("PAD_POD_MERGE") == "1"
+POD_GAP_S = 45.0
+POD_TIGHT_GAP_S = 6.0
+# Exp 20b: promotion needs sponsorship language (strong commercial or an
+# opening cue) and the promoted start moves to that opening cue.
+POD_MERGE_STRICT = os.environ.get("PAD_POD_MERGE_STRICT") == "1"
+# Exp 20c (strict only): accepted blocks merge only when touching or when
+# the gap itself carries sponsorship language; a promoted break's end is
+# pulled in to its last URL/CTA/disclaimer phrase.
+POD_TOUCH_GAP_S = 1.0
+POD_END_GAP_S = 1.5
+POD_END_PAD_S = 0.5
+SOUNDCHANGE_TRIM_S = 90
+SOUNDCHANGE_TRIM_PCT = 98.0
+SOUNDCHANGE_TRIM_MIN_S = 8
 # Whisper threads: faster-whisper's own default is 4; never use every
 # core (8 threads on 8 vCPUs was slower and, with AMX on, corrupted).
 WHISPER_THREADS = int(os.environ.get("PAD_WHISPER_THREADS") or
@@ -4047,6 +4116,25 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
             tag="post-grow refine end")
     blocks = _extend_edge_through_leading_gap(sorted(blocks), words, nw)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
+    # Sound-change edge snap / start trim and pod merge (Experiments 17, 20;
+    # flags off by default). Run before the bumper anchor and the final floor
+    # re-check so the repeat-anchor edges win and the floor covers moved edges.
+    if (SOUNDCHANGE_SNAP or SOUNDCHANGE_TRIM) and mp3_path and blocks:
+        try:
+            _sc_curve = _soundchange_curve(_spec_per_second(
+                _load_wav_f32(mp3_path), hop=SOUNDCHANGE_HOP))
+        except Exception as exc:
+            log(f"  sound-change: unavailable ({exc!r})")
+            _sc_curve = None
+        if _sc_curve is not None and SOUNDCHANGE_SNAP:
+            blocks = _soundchange_snap_edges(sorted(blocks), mp3_path, curve=_sc_curve,
+                                                 words=words, nw=nw, sponsors=sponsors)
+        if _sc_curve is not None and SOUNDCHANGE_TRIM:
+            blocks = _soundchange_trim_starts(sorted(blocks), _sc_curve, words, nw, sponsors)
+
+    if POD_MERGE and blocks:
+        blocks = _pod_promote_and_merge(blocks, candidates, words, nw, sponsors)
+
     # Repeat-anchor edges (Experiment 19, flag off by default).
     if BUMPER_ANCHOR:
         blocks = _bumper_anchor_blocks(mp3_path, sorted(blocks))
@@ -6383,6 +6471,308 @@ def _v4vish_near(nw, i, radius=40):
 
 
 _YAMNET = {}
+_SPEC = {}
+
+
+def _spec_per_second(audio, sr=16000, hop=1.0):
+    """Per-second (per `hop` seconds, see SOUNDCHANGE_HOP) log-mel statistics: 40-band log-mel mean and std over
+    25 ms / 10 ms frames, log RMS and log spectral flatness (82 dims)."""
+    import numpy as np
+    n = len(audio) // sr
+    if n < 1:
+        return np.zeros((0, 82), dtype=np.float32)
+    nfft = 512
+    if "fb" not in _SPEC:
+        def mel(f):
+            return 2595 * np.log10(1 + f / 700)
+
+        def imel(m):
+            return 700 * (10 ** (m / 2595) - 1)
+        pts = imel(np.linspace(mel(60), mel(7600), 42))
+        bins = np.floor((nfft + 1) * pts / sr).astype(int)
+        fb = np.zeros((40, nfft // 2 + 1), np.float32)
+        for i in range(40):
+            a, b, c = bins[i], bins[i + 1], bins[i + 2]
+            fb[i, a:b] = (np.arange(a, b) - a) / max(b - a, 1)
+            fb[i, b:c] = (c - np.arange(b, c)) / max(c - b, 1)
+        _SPEC["fb"] = fb
+        _SPEC["win"] = np.hanning(400).astype(np.float32)
+    fb, win = _SPEC["fb"], _SPEC["win"]
+    audio = np.concatenate([np.asarray(audio[:n * sr], np.float32),
+                            np.zeros(400, np.float32)])
+    lms, fls = [], []
+    for c in range(0, n, 60):  # 60 s chunks keep memory flat
+        k = min(n, c + 60) - c
+        seg = np.ascontiguousarray(audio[c * sr:(c + k) * sr + 240], dtype=np.float32)
+        nf = (len(seg) - 400) // 160 + 1
+        fr = np.lib.stride_tricks.as_strided(
+            seg, (nf, 400), (seg.strides[0] * 160, seg.strides[0])) * win
+        pw = np.abs(np.fft.rfft(fr, nfft)) ** 2 + 1e-10
+        lms.append(np.log(pw @ fb.T + 1e-8)[:k * 100])
+        fls.append((np.exp(np.mean(np.log(pw), 1)) / np.mean(pw, 1))[:k * 100])
+    lm = np.concatenate(lms)
+    fl = np.concatenate(fls)
+    F = int(round(100 * hop))  # 10 ms frames per feature block
+    if F < 1 or 100 % F:
+        F = 100
+    SB = sr * F // 100         # samples per feature block
+    m = lm.shape[0] // F
+    lm = lm[:m * F].reshape(m, F, 40)
+    fl = fl[:m * F].reshape(m, F)
+    rms = np.sqrt(np.mean(np.asarray(audio[:m * SB], np.float32).reshape(m, SB) ** 2, 1) + 1e-12)
+    return np.concatenate([lm.mean(1), lm.std(1), np.log(rms)[:, None],
+                           np.log(fl.mean(1) + 1e-8)[:, None]], 1).astype(np.float32)
+
+
+def _soundchange_curve(feats):
+    """Change-point score per second: distance between the mean of the
+    SOUNDCHANGE_W seconds before and after, on per-episode standardized
+    PCA features (near-silent seconds excluded from the fit)."""
+    import numpy as np
+    X = np.asarray(feats, dtype=np.float64)
+    n = len(X)
+    hop = SOUNDCHANGE_HOP
+    W = int(round(SOUNDCHANGE_W / hop))  # blocks per side (4 s)
+    if n * hop < 4 * SOUNDCHANGE_W + 60:
+        return None
+    lr = X[:, 80]
+    keep = lr > np.percentile(lr, 10) - 0.5
+    mu = X[keep].mean(0)
+    sd = X[keep].std(0) + 1e-6
+    Z = (X - mu) / sd
+    _, _, vt = np.linalg.svd(Z[keep][::2], full_matrices=False)
+    P = Z @ vt[:SOUNDCHANGE_DIMS].T
+    cs = np.cumsum(np.vstack([np.zeros((1, P.shape[1])), P]), 0)
+    c = np.zeros(n)
+    t = np.arange(W, n - W)
+    c[W:n - W] = np.linalg.norm((cs[t] - cs[t - W]) - (cs[t + W] - cs[t]), axis=1) / W
+    return c
+
+
+def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, sponsors=None):
+    """Move each block edge to the nearest strong change-point peak
+    (inward within SOUNDCHANGE_SNAP_S, outward within
+    SOUNDCHANGE_SNAP_OUT_S; see SOUNDCHANGE_SNAP). Never moves an
+    edge across a neighbouring block or shrinks a block below half
+    its length."""
+    import numpy as np
+    c = curve
+    if c is None:
+        try:
+            c = _soundchange_curve(_spec_per_second(
+                _load_wav_f32(mp3_path), hop=SOUNDCHANGE_HOP))
+        except Exception as exc:
+            log(f"  sound-change: unavailable ({exc!r})")
+            return blocks
+    if c is None:
+        return blocks
+    n = len(c)
+    hop = SOUNDCHANGE_HOP
+    pk = int(round(2.0 / hop))  # local-peak half-window (2 s)
+    th = np.percentile(c, SOUNDCHANGE_PCT)
+
+    guard = SOUNDCHANGE_PODGUARD and words is not None
+    variants = [v for sp in (sponsors or []) for v in sp.get('variants', [])]
+
+    def adish(t0, t1):
+        return (_adish_in_window(words, nw, t0, t1, variants)
+                or _window_has_strong_commercial(words, nw, t0, t1))
+
+    def snap(t, side):
+        # outward = earlier for a start, later for an end
+        back, fwd = ((SOUNDCHANGE_SNAP_OUT_S, SOUNDCHANGE_SNAP_S) if side == "start"
+                     else (SOUNDCHANGE_SNAP_S, SOUNDCHANGE_SNAP_OUT_S))
+        lo = max(0, int(round((t - back) / hop)))
+        hi = min(n, int(round((t + fwd) / hop)) + 1)
+        cand = [j for j in range(lo, hi)
+                if c[j] >= th and c[j] == c[max(0, j - pk):j + pk + 1].max()]
+        if guard:
+            # an inward move must not cut off ad text
+            cand = [j for j in cand
+                    if not ((side == "start" and j * hop > t + 0.5 and adish(t, j * hop))
+                            or (side == "end" and j * hop < t - 0.5 and adish(j * hop, t)))]
+        if not cand:
+            return t
+        return float(min(cand, key=lambda j: abs(j * hop - t)) * hop)
+
+    out = []
+    for i, (s, e, l) in enumerate(blocks):
+        s2, e2 = snap(s, "start"), snap(e, "end")
+        prev_e = out[-1][1] if out else -1.0
+        next_s = blocks[i + 1][0] if i + 1 < len(blocks) else float("inf")
+        if s2 < prev_e:
+            s2 = s
+        if e2 > next_s:
+            e2 = e
+        if e2 - s2 < max(5.0, 0.5 * (e - s)):
+            s2, e2 = s, e
+        # Floor re-check (C2 for this stage): never shrink a block below
+        # the lowest heat-map floor.
+        if e2 - s2 < HEATMAP_MIN_AD_LEN and e2 - s2 < e - s:
+            s2, e2 = s, e
+        if (s2, e2) != (s, e):
+            log(f"  sound-change snap {s:.1f}-{e:.1f}s -> {s2:.1f}-{e2:.1f}s ('{l}')")
+        out.append((s2, e2, l))
+    return out
+
+
+
+def _pod_promote_and_merge(blocks, candidates, words, nw, sponsors):
+    """See POD_MERGE. Generic: no sponsor names, only adjacency plus the
+    shared ad-text evidence helpers."""
+    variants = [v for sp in (sponsors or []) for v in sp.get('variants', [])]
+
+    def gap_ok(a_end, b_start):
+        g = b_start - a_end
+        if g <= POD_TIGHT_GAP_S:
+            return True
+        if g > POD_GAP_S:
+            return False
+        return (_adish_in_window(words, nw, a_end, b_start, variants)
+                or _window_has_strong_commercial(words, nw, a_end, b_start))
+
+    blocks = sorted((float(b[0]), float(b[1]), b[2]) for b in blocks)
+    sus = []
+    for s, e, label, method in candidates:
+        if method != 'url' or not (MIN_AD_LEN <= e - s <= MAX_AD_LEN):
+            continue
+        if any(s < be and e > bs for bs, be, _ in blocks):
+            continue
+        sus.append((float(s), float(e), label))
+    sus.sort()
+
+    def near(a, b):
+        a0, a1 = a[0], a[1]
+        b0, b1 = b[0], b[1]
+        return gap_ok(a1, b0) if a1 <= b0 else (gap_ok(b1, a0) if b1 <= a0 else True)
+
+    def evidence(x):
+        # sponsorship language in the suspect or the 30 s before it; a bare
+        # URL (e.g. the show's own contact address) is not enough
+        return (_window_has_strong_commercial(words, nw, x[0] - 30, x[1])
+                or bool(_has_opening_cue(words, nw, x[0] - 30, x[1])))
+
+    def refine_start(x):
+        if not POD_MERGE_STRICT:
+            return x
+        cues = _has_opening_cue(words, nw, x[0] - 30, x[0] + 30) or []
+        cues = [t for t, _ in cues if not any(bs <= t < be for bs, be, _ in blocks)]
+        if cues:
+            return (float(min(cues)), x[1], x[2])
+        return x
+
+    promoted = []
+    changed = True
+    while changed:
+        changed = False
+        for x in list(sus):
+            anchors = blocks + promoted
+            others = [y for y in sus if y is not x and y[2] != x[2]]
+            if POD_MERGE_STRICT:
+                # needs its own sponsorship evidence plus a neighbour, or
+                # chains onto an already promoted (evidenced) suspect
+                ok = ((evidence(x) and (any(near(x, a) for a in anchors)
+                                         or any(near(x, y) for y in others)))
+                      or any(near(x, p) for p in promoted))
+            else:
+                ok = any(near(x, a) for a in anchors) or any(near(x, y) for y in others)
+            if ok:
+                promoted.append(refine_start(x))
+                sus.remove(x)
+                changed = True
+    for s, e, l in promoted:
+        log(f"  pod promote url suspect '{l}': {s:.0f}s-{e:.0f}s")
+    allb = sorted(blocks + [(s, e, f"pod/url:{l}") for s, e, l in promoted])
+    out = []
+    pset = {(s, e) for s, e, _ in promoted}
+
+    def accepted_pair_ok(a_end, b_start):
+        g = b_start - a_end
+        if not POD_MERGE_STRICT:
+            return g <= POD_TIGHT_GAP_S
+        # strict: touching blocks, or a short gap that itself carries
+        # sponsorship language (an ad-to-ad hand-off)
+        return g <= POD_TOUCH_GAP_S or (
+            g <= POD_TIGHT_GAP_S and a_end + 0.2 < b_start - 0.2
+            and _window_has_strong_commercial(words, nw, a_end + 0.2, b_start - 0.2))
+
+    def tighten_end(s0, e0):
+        """Promoted break end -> end of the phrase holding its last
+        URL / CTA / disclaimer word, plus POD_END_PAD_S."""
+        idx = [j for j, w in enumerate(words) if s0 <= w[0] and w[1] <= e0 + 0.5]
+        last = None
+        for j in reversed(idx):
+            if _adish_in_window(words, nw, words[j][0], words[j][1], variants):
+                last = j
+                break
+        if last is None:
+            return e0
+        k = last
+        while (k + 1 < len(words) and words[k + 1][0] < e0
+               and words[k + 1][0] - words[k][1] < POD_END_GAP_S):
+            k += 1
+        ne = min(e0, float(words[k][1]) + POD_END_PAD_S)
+        if ne < e0 - 0.5:
+            log(f"  pod tighten end {e0:.1f}s -> {ne:.1f}s")
+        return ne
+
+    for s, e, l in allb:
+        # two accepted blocks merge only across a tight gap (a separate
+        # splitter decided they differ); a promoted suspect joins its
+        # neighbour across any short gap that reads as an ad
+        isp = (s, e) in pset
+        either_promoted = out and (isp or out[-1][3])
+        if out and ((not either_promoted and accepted_pair_ok(out[-1][1], s))
+                    or (either_promoted and gap_ok(out[-1][1], s))) \
+                and max(e, out[-1][1]) - out[-1][0] <= MAX_AD_LEN:
+            ps, pe, pl, pp, ep = out[-1]
+            log(f"  pod merge {ps:.0f}s-{pe:.0f}s + {s:.0f}s-{e:.0f}s")
+            out[-1] = (ps, max(pe, e), pl, pp or isp, isp if e >= pe else ep)
+        else:
+            out.append((s, e, l, isp, isp))
+    res = []
+    for s, e, l, _, end_promoted in out:
+        if POD_MERGE_STRICT and end_promoted:
+            e = max(s + MIN_AD_LEN, tighten_end(s, e))
+        res.append((s, e, l))
+    return res
+
+def _soundchange_trim_starts(blocks, curve, words, nw, sponsors):
+    """See SOUNDCHANGE_TRIM: move a block start inward to the strongest
+    change-point peak in its first SOUNDCHANGE_TRIM_S seconds when the
+    trimmed-off part carries no ad-text evidence. Keeps at least
+    max(15 s, half the block)."""
+    import numpy as np
+    c = curve
+    n = len(c)
+    hop = SOUNDCHANGE_HOP
+    pk = int(round(2.0 / hop))
+    th = np.percentile(c, SOUNDCHANGE_TRIM_PCT)
+    variants = [v for sp in (sponsors or []) for v in sp.get('variants', [])]
+    out = []
+    for blk in blocks:
+        s, e = blk[0], blk[1]
+        keep = max(15.0, 0.5 * (e - s))
+        lo = max(pk, int((s + SOUNDCHANGE_TRIM_MIN_S) / hop))
+        hi = min(n - pk, int((s + SOUNDCHANGE_TRIM_S) / hop))
+        cand = []
+        for j in range(lo, hi):
+            tj = j * hop
+            if c[j] < th or c[j] != c[j - pk:j + pk + 1].max() or e - tj < keep:
+                continue
+            if e - tj < HEATMAP_MIN_AD_LEN:  # floor re-check (C2)
+                continue
+            if (_adish_in_window(words, nw, s, tj, variants)
+                    or _window_has_strong_commercial(words, nw, s, tj)
+                    or _has_opening_cue(words, nw, s, tj)):
+                continue
+            cand.append(j)
+        if cand:
+            j = max(cand, key=lambda k: c[k]) * hop
+            log(f"  sound-change trim start {s:.1f}s -> {j:.1f}s (end {e:.1f}s, '{blk[2]}')")
+            blk = (float(j),) + tuple(blk[1:])
+        out.append(blk)
+    return out
 
 
 def _yamnet_model_path():
