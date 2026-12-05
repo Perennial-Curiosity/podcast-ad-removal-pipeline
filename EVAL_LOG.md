@@ -2968,6 +2968,58 @@ the repeat-ad re-snap passes `guard=True` as it did in #9. EVAL_LOG:
 Exp 23. `PAD_REPEAT_ADS` stays off by default. The A/B re-score on main
 a9289be is in the Exp 22d entry below.
 
+### Experiment 22d — refresh onto main a9289be (PR #13 merged), flag-on re-score (2026-12-05)
+
+Main a9289be was merged into `grok/repeat-ads-rebased` (no force-push).
+#14's duplicate sound-change snap was dropped; main's #13 copy is the
+only one. `_soundchange_snap_edges` takes optional `guard=None` (None =
+follow `PAD_SOUNDCHANGE_PODGUARD`, default behaviour unchanged); the
+repeat-ad re-snap still passes `guard=True`. `PAD_REPEAT_ADS` stays off
+by default. 131 unit tests pass (main a9289be: 129). Library for the
+flag-on run: same-show sibling `.npz` features for the 20 SB-25 episodes
+that have at least one sibling in the set (Huberman 8, Modern Wisdom 4,
+Security Now 5, Vergecast 3). 99pi, Acquired, Lex 499 and Unsubscribe
+have no sibling in the set, so the detector is a no-op there.
+
+**Flag-off identity vs main a9289be:** `detect_ad_blocks` on all 24
+cached SponsorBlock-25 transcripts + audio, all `PAD_*` unset: the 24
+block JSONs are byte-identical, and the 24 logs are identical once
+timestamps are ignored. No Whisper was run.
+
+**Owner 286/287** (17 labels; library = other Unsubscribe episodes
+283–290 as in Exp 19/22b): flag off, flag on, and main a9289be are
+identical: 15/17 found, 5 FP, median 3.59 s, 30.0% within 1 s, 43.3%
+within 2 s, p90 20.7 s.
+
+**SponsorBlock all-24 (102 labels) and stable-5 (23 labels):**
+
+| set | config | found | FP | median | within 1 s / 2 s | p90 |
+|---|---|---|---|---|---|---|
+| all-24 | main a9289be | 74 | 28 | 6.7 | 24.3% / 33.8% | 44.1 |
+| all-24 | flag off | 74 | 28 | 6.7 | 24.3% / 33.8% | 44.1 |
+| all-24 | `PAD_REPEAT_ADS=1` | 77 | 31 | 5.4 | 19.5% / 31.2% | 42.2 |
+| stable-5 | main / flag off / flag on | 17 | 6 | 5.2 | 11.8% / 20.6% | 32.6 |
+
+Shared-label rescore (the 74 ads both main and flag-on find; 148 edges):
+
+| set | side | median | within 1 s / 2 s | p90 |
+|---|---|---|---|---|
+| all-24 shared | main | 6.69 | 24.3% / 33.8% | 44.1 |
+| all-24 shared | flag on | 5.76 | 17.6% / 29.7% | 43.6 |
+| stable-5 shared | both | 5.16 | 11.8% / 20.6% | 32.6 |
+
+11 episodes differ under the flag (all 8 Huberman, 2 Modern Wisdom,
+SN 1103). Stable-5 is unchanged (no sibling library for those five, or
+no accepted repeat segment).
+
+**A/B vs main a9289be, all-24:** median improves (6.7 → 5.4) and recall
+rises (74 → 77), but within 1 s falls 24.3% → 19.5% (fails the "improves
+or holds" clause). False blocks 28 → 31 is a 10.7% rise, just over the
+~10% cap. On the 74 shared ads the same pattern holds (median 6.69 →
+5.76, within 1 s 24.3% → 17.6%). Owner and stable-5 are unchanged.
+**Fails the TESTS.md rule. Flag stays off; PR stays a draft / not for
+merge.**
+
 ## Experiment 23 — port leftover PR #1 / PR #4 behaviour onto main (2026-12-04, flags OFF)
 
 PRs #1 (`blab-validation`) and #4 (`fix/p1-bugs`) were opened in November, before
