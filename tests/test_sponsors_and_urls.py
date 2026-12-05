@@ -1473,3 +1473,58 @@ def test_soundchange_snap_and_trim_respect_floor():
     talk = [(s0 + i, s0 + i + 0.6, "and that was our story today") for i in range(0, 30, 2)]
     out = rp._soundchange_trim_starts([(s0, e0, "acme")], c, talk, rp.norm_words(talk), [])
     assert out[0][1] - out[0][0] >= floor
+
+
+def test_soundchange_hop_env_parsing():
+    f = rp._soundchange_hop_from_env
+    assert f(None) == 1.0 and f("") == 1.0 and f("abc") == 1.0 and f("0") == 1.0
+    assert f("1") == 1.0 and f("0.5") == 0.5 and f("0.25") == 0.25 and f("0.1") == 0.1
+    assert f("0.3") == 1.0 and f("2") == 1.0 and f("0.125") == 1.0   # unsupported: original grid
+    assert rp.SOUNDCHANGE_HOP == 1.0  # default (flag unset in the test env)
+
+
+def test_spec_hop_default_is_the_per_second_grid():
+    import pytest
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(1)
+    audio = (0.05 * rng.standard_normal(16000 * 70)).astype(np.float32)
+    a = rp._spec_per_second(audio)
+    assert np.array_equal(a, rp._spec_per_second(audio, hop=1.0))
+    b = rp._spec_per_second(audio, hop=0.25)
+    assert b.shape == (280, 82) and a.shape == (70, 82)
+
+
+def test_soundchange_curve_resolves_a_half_second_splice(monkeypatch):
+    import pytest
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(0)
+    sr = 16000
+    t = np.arange(600 * sr) / sr
+    audio = (0.05 * rng.standard_normal(len(t))).astype(np.float32)
+    seg = slice(int(300.5 * sr), int(360.5 * sr))   # splices fall mid-second
+    audio[seg] = (0.3 * np.sin(2 * np.pi * 440 * t[seg])
+                  + 0.01 * rng.standard_normal(seg.stop - seg.start)).astype(np.float32)
+    monkeypatch.setattr(rp, "SOUNDCHANGE_HOP", 0.25)
+    c = rp._soundchange_curve(rp._spec_per_second(audio, hop=0.25))
+    assert len(c) == 2400
+    top = [int(i) * 0.25 for i in np.argsort(-c)[:8]]
+    assert any(abs(x - 300.5) <= 0.5 for x in top) and any(abs(x - 360.5) <= 0.5 for x in top)
+
+
+def test_soundchange_snap_and_trim_land_between_seconds(monkeypatch):
+    import pytest
+    np = pytest.importorskip("numpy")
+    monkeypatch.setattr(rp, "SOUNDCHANGE_HOP", 0.25)
+    c = np.zeros(4800) + np.linspace(0, 0.01, 4800)
+    c[int(300.5 / 0.25)] = 5.0   # strong change at 300.5 s
+    out = rp._soundchange_snap_edges([(304.0, 400.0, "acme")], None, curve=c)
+    assert out == [(300.5, 400.0, "acme")]
+    # outside the search window nothing moves
+    out = rp._soundchange_snap_edges([(320.0, 400.0, "acme")], None, curve=c)
+    assert out == [(320.0, 400.0, "acme")]
+    # trim lands on the sub-second peak when the trimmed part has no ad text
+    c2 = np.zeros(4800) + np.linspace(0, 0.01, 4800)
+    c2[int(318.75 / 0.25)] = 9.0
+    talk = [(300.0 + i, 300.6 + i, "and that was our story today") for i in range(0, 18, 2)]
+    out = rp._soundchange_trim_starts([(300.0, 400.0, "acme")], c2, talk, rp.norm_words(talk), [])
+    assert out[0][0] == 318.75

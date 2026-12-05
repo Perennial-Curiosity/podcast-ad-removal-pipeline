@@ -319,6 +319,25 @@ SOUNDCHANGE_SNAP_OUT_S = 5    # outward search (growing a block)
 SOUNDCHANGE_PCT = 95.0
 SOUNDCHANGE_W = 4
 SOUNDCHANGE_DIMS = 24
+# Exp 21c (OFF by default): PAD_SOUNDCHANGE_HOP=0.25 builds the change-point
+# curve on a sub-second grid (one feature block per hop instead of per
+# second) so snapped / trimmed edges can land between whole seconds. Only
+# hops of 1/K for K in {1, 2, 4, 5, 10} are accepted (a block is a whole
+# number of 10 ms frames); anything else, or unset, means 1.0 s, which is
+# the original behaviour.
+def _soundchange_hop_from_env(raw=None):
+    raw = os.environ.get("PAD_SOUNDCHANGE_HOP") if raw is None else raw
+    try:
+        h = float(raw)
+        k = round(1.0 / h)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 1.0
+    if k in (1, 2, 4, 5, 10) and abs(1.0 / h - k) < 1e-6:
+        return 1.0 / k
+    return 1.0
+
+
+SOUNDCHANGE_HOP = _soundchange_hop_from_env()
 # Sound-change start trim (Experiment 17b, OFF by default;
 # PAD_SOUNDCHANGE_TRIM=1). A block whose text-based start runs into
 # show talk is trimmed to a very strong change-point (episode top
@@ -4102,7 +4121,8 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
     # re-check so the repeat-anchor edges win and the floor covers moved edges.
     if (SOUNDCHANGE_SNAP or SOUNDCHANGE_TRIM) and mp3_path and blocks:
         try:
-            _sc_curve = _soundchange_curve(_spec_per_second(_load_wav_f32(mp3_path)))
+            _sc_curve = _soundchange_curve(_spec_per_second(
+                _load_wav_f32(mp3_path), hop=SOUNDCHANGE_HOP))
         except Exception as exc:
             log(f"  sound-change: unavailable ({exc!r})")
             _sc_curve = None
@@ -6454,8 +6474,8 @@ _YAMNET = {}
 _SPEC = {}
 
 
-def _spec_per_second(audio, sr=16000):
-    """Per-second log-mel statistics: 40-band log-mel mean and std over
+def _spec_per_second(audio, sr=16000, hop=1.0):
+    """Per-second (per `hop` seconds, see SOUNDCHANGE_HOP) log-mel statistics: 40-band log-mel mean and std over
     25 ms / 10 ms frames, log RMS and log spectral flatness (82 dims)."""
     import numpy as np
     n = len(audio) // sr
@@ -6492,10 +6512,14 @@ def _spec_per_second(audio, sr=16000):
         fls.append((np.exp(np.mean(np.log(pw), 1)) / np.mean(pw, 1))[:k * 100])
     lm = np.concatenate(lms)
     fl = np.concatenate(fls)
-    m = lm.shape[0] // 100
-    lm = lm[:m * 100].reshape(m, 100, 40)
-    fl = fl[:m * 100].reshape(m, 100)
-    rms = np.sqrt(np.mean(np.asarray(audio[:m * sr], np.float32).reshape(m, sr) ** 2, 1) + 1e-12)
+    F = int(round(100 * hop))  # 10 ms frames per feature block
+    if F < 1 or 100 % F:
+        F = 100
+    SB = sr * F // 100         # samples per feature block
+    m = lm.shape[0] // F
+    lm = lm[:m * F].reshape(m, F, 40)
+    fl = fl[:m * F].reshape(m, F)
+    rms = np.sqrt(np.mean(np.asarray(audio[:m * SB], np.float32).reshape(m, SB) ** 2, 1) + 1e-12)
     return np.concatenate([lm.mean(1), lm.std(1), np.log(rms)[:, None],
                            np.log(fl.mean(1) + 1e-8)[:, None]], 1).astype(np.float32)
 
@@ -6507,8 +6531,9 @@ def _soundchange_curve(feats):
     import numpy as np
     X = np.asarray(feats, dtype=np.float64)
     n = len(X)
-    W = SOUNDCHANGE_W
-    if n < 4 * W + 60:
+    hop = SOUNDCHANGE_HOP
+    W = int(round(SOUNDCHANGE_W / hop))  # blocks per side (4 s)
+    if n * hop < 4 * SOUNDCHANGE_W + 60:
         return None
     lr = X[:, 80]
     keep = lr > np.percentile(lr, 10) - 0.5
@@ -6534,13 +6559,16 @@ def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, s
     c = curve
     if c is None:
         try:
-            c = _soundchange_curve(_spec_per_second(_load_wav_f32(mp3_path)))
+            c = _soundchange_curve(_spec_per_second(
+                _load_wav_f32(mp3_path), hop=SOUNDCHANGE_HOP))
         except Exception as exc:
             log(f"  sound-change: unavailable ({exc!r})")
             return blocks
     if c is None:
         return blocks
     n = len(c)
+    hop = SOUNDCHANGE_HOP
+    pk = int(round(2.0 / hop))  # local-peak half-window (2 s)
     th = np.percentile(c, SOUNDCHANGE_PCT)
 
     guard = SOUNDCHANGE_PODGUARD and words is not None
@@ -6554,18 +6582,18 @@ def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, s
         # outward = earlier for a start, later for an end
         back, fwd = ((SOUNDCHANGE_SNAP_OUT_S, SOUNDCHANGE_SNAP_S) if side == "start"
                      else (SOUNDCHANGE_SNAP_S, SOUNDCHANGE_SNAP_OUT_S))
-        lo = max(0, int(round(t - back)))
-        hi = min(n, int(round(t + fwd)) + 1)
+        lo = max(0, int(round((t - back) / hop)))
+        hi = min(n, int(round((t + fwd) / hop)) + 1)
         cand = [j for j in range(lo, hi)
-                if c[j] >= th and c[j] == c[max(0, j - 2):j + 3].max()]
+                if c[j] >= th and c[j] == c[max(0, j - pk):j + pk + 1].max()]
         if guard:
             # an inward move must not cut off ad text
             cand = [j for j in cand
-                    if not ((side == "start" and j > t + 0.5 and adish(t, j))
-                            or (side == "end" and j < t - 0.5 and adish(j, t)))]
+                    if not ((side == "start" and j * hop > t + 0.5 and adish(t, j * hop))
+                            or (side == "end" and j * hop < t - 0.5 and adish(j * hop, t)))]
         if not cand:
             return t
-        return float(min(cand, key=lambda j: abs(j - t)))
+        return float(min(cand, key=lambda j: abs(j * hop - t)) * hop)
 
     out = []
     for i, (s, e, l) in enumerate(blocks):
@@ -6717,27 +6745,30 @@ def _soundchange_trim_starts(blocks, curve, words, nw, sponsors):
     import numpy as np
     c = curve
     n = len(c)
+    hop = SOUNDCHANGE_HOP
+    pk = int(round(2.0 / hop))
     th = np.percentile(c, SOUNDCHANGE_TRIM_PCT)
     variants = [v for sp in (sponsors or []) for v in sp.get('variants', [])]
     out = []
     for blk in blocks:
         s, e = blk[0], blk[1]
         keep = max(15.0, 0.5 * (e - s))
-        lo = max(2, int(s + SOUNDCHANGE_TRIM_MIN_S))
-        hi = min(n - 2, int(s + SOUNDCHANGE_TRIM_S))
+        lo = max(pk, int((s + SOUNDCHANGE_TRIM_MIN_S) / hop))
+        hi = min(n - pk, int((s + SOUNDCHANGE_TRIM_S) / hop))
         cand = []
         for j in range(lo, hi):
-            if c[j] < th or c[j] != c[j - 2:j + 3].max() or e - j < keep:
+            tj = j * hop
+            if c[j] < th or c[j] != c[j - pk:j + pk + 1].max() or e - tj < keep:
                 continue
-            if e - j < HEATMAP_MIN_AD_LEN:  # floor re-check (C2)
+            if e - tj < HEATMAP_MIN_AD_LEN:  # floor re-check (C2)
                 continue
-            if (_adish_in_window(words, nw, s, j, variants)
-                    or _window_has_strong_commercial(words, nw, s, j)
-                    or _has_opening_cue(words, nw, s, j)):
+            if (_adish_in_window(words, nw, s, tj, variants)
+                    or _window_has_strong_commercial(words, nw, s, tj)
+                    or _has_opening_cue(words, nw, s, tj)):
                 continue
             cand.append(j)
         if cand:
-            j = max(cand, key=lambda k: c[k])
+            j = max(cand, key=lambda k: c[k]) * hop
             log(f"  sound-change trim start {s:.1f}s -> {j:.1f}s (end {e:.1f}s, '{blk[2]}')")
             blk = (float(j),) + tuple(blk[1:])
         out.append(blk)
