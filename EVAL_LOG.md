@@ -2666,6 +2666,130 @@ only move an edge when the current placement is not already near a
 pause or within ~1 s of a word boundary, so already-good edges are left
 alone. That is not measured here.
 
+### Experiment 21d — gated sound-change snap (`PAD_SOUNDCHANGE_SNAP_GATE`, 2026-12-05)
+
+Idea (from Exp 21c): the snap pulls edges main already has within ~0.2 s
+1.7-3.2 s onto a nearby strong peak. Leave an edge alone when it already
+sits on a pause.
+
+Flags, all default off:
+- `PAD_SOUNDCHANGE_SNAP_GATE=1`: skip the snap for an edge that is inside
+  (or within `PAD_SOUNDCHANGE_GATE_TOL`, default 0.1 s, of) an inter-word
+  gap of at least `PAD_SOUNDCHANGE_GATE_GAP` (default 0.5 s) or of a
+  detected silence (the 0.8 s `find_silences` list). Only applies inside
+  the snap; `PAD_SOUNDCHANGE_SNAP=1` is still needed.
+- `PAD_SOUNDCHANGE_SNAP_MAXMOVE=<s>`: cap on how far any snap may move an
+  edge (unset = no cap, the original behaviour).
+
+Thresholds were picked before scoring from a diagnostic on main's matched
+edges (38 within 1 s, 110 beyond): 89% of the within-1 s edges sit inside
+a word gap of at least 0.25 s (76% at 0.5 s), against 67% / 47% of the
+others, and 92% are within 0.2 s of any gap. The gate therefore uses the
+0.5 s gap (tight) and a 0.25 s variant (`g25gap25`); the cap is 1.5 s.
+Unit tests: 129 pass (main 113; +3 gate/cap/default tests on top of the
+hop tests).
+
+**Flag-off identity.** `g_off` (this branch, no `PAD_*`) is byte-identical
+to main (`p13_main`) on 24/24 SponsorBlock episodes.
+
+**SponsorBlock-25** (24 episodes, 102 labels; baseline main 74 / 28 FP /
+6.7 s / 24.3% within 1 s / 33.8% within 2 s / p90 44.1). All gated
+configs use `SNAP_GATE=1`; hop in the label.
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 | A/B (strict) |
+|---|---|---|---|---|---|---|---|
+| ungated SNAP, hop 0.25 (Exp 21c) | 75 | 27 | 6.5 | 16.7% | 30.7% | 43.6 | FAIL (≤1 s) |
+| gate, hop 0.25 (`g25`) | 75 | 27 | 6.7 | 24.7% | 33.3% | 43.6 | no gain: median equal |
+| gate + PODGUARD, hop 0.25 (`g25pg`) | 75 | 27 | 6.3 | 24.0% | 34.0% | 44.0 | FAIL (≤1 s −0.3 pt = 1 edge) |
+| gate, hop 0.5 (`g50`) | 74 | 28 | 6.7 | 23.0% | 32.4% | 44.2 | FAIL (≤1 s) |
+| gate + PODGUARD, hop 0.5 (`g50pg`) | 74 | 28 | 5.9 | 23.0% | 33.8% | 44.3 | FAIL (≤1 s −1.3 pt) |
+| gate + MAXMOVE 1.5, hop 0.25 (`g25c`) | 74 | 28 | 6.7 | 25.0% | 33.8% | 44.1 | no gain: median equal |
+| gate, gap 0.25, hop 0.25 (`g25gap25`) | 74 | 28 | 6.7 | 25.0% | 34.5% | 43.8 | no gain: median equal |
+| gate + PODGUARD + POD_MERGE, hop 0.25 (`g25pod`) | 76 | 30 | 5.7 | 25.0% | 34.9% | 43.9 | **PASS** (FP +7%, recall +0.020) |
+| *control:* POD_MERGE (+PODGUARD, no snap) (`g_podonly`) | 75 | 31 | 6.1 | 25.3% | 34.7% | 44.0 | PASS on medians/≤1 s; FP +10.7% |
+
+Stable-5 (23 labels): main 17 found / 6 FP / 5.2 / 11.8% / 20.6% / p90 32.6.
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 |
+|---|---|---|---|---|---|---|
+| `g25` | 17 | 6 | 5.2 | 8.8% | 20.6% | 32.6 |
+| `g25pg` | 17 | 6 | 4.8 | 8.8% | 23.5% | 32.6 |
+| `g50` / `g50pg` | 17 | 6 | 5.4 / 5.2 | 8.8% | 20.6% / 23.5% | 32.6 |
+| `g25c` | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| `g25gap25` | 17 | 6 | 5.4 | 11.8% | 23.5% | 32.6 |
+| `g25pod` | 17 | 7 | 4.8 | 8.8% | 23.5% | 37.9 |
+| `g_podonly` | 17 | 7 | 5.2 | 11.8% | 20.6% | 37.9 |
+
+The stable-5 ≤1 s drops of 3.0 pt are one edge of 34. The extra stable-5
+false block and the p90 rise (32.6 → 37.9) come from POD_MERGE itself
+(`g_podonly` has them too).
+
+Shared labels (74 labels found by both main and the config; errors
+rounded to 0.1 s): main median 6.7 / ≤1 s 25.7% / ≤2 s 33.8%.
+
+| config | median | ≤1 s | ≤2 s | p90 |
+|---|---|---|---|---|
+| `g25` | 6.7 | 25.7% | 33.1% | 43.8 |
+| `g25pg` | 6.3 | 25.0% | 33.8% | 44.1 |
+| `g50` / `g50pg` | 6.7 / 5.85 | 24.3% / 24.3% | 32.4% / 33.8% | 44.2 / 44.3 |
+| `g25c` | 6.7 | 26.4% | 33.8% | 44.1 |
+| `g25gap25` | 6.7 | 26.4% | 34.5% | 43.8 |
+| `g25pod` | 5.7 | 25.7% | 34.5% | 44.1 |
+| `g_podonly` | 6.3 | 26.4% | 34.5% | 44.1 |
+
+**Owner truth, Unsubscribe 286/287 (17 ads)**: main 15/17, 5 FP, median
+3.59, ≤1 s 30.0%, ≤2 s 43.3%, p90 20.7. Every gated config also finds
+15/17 with 5 FP, median 3.59 and ≤2 s 43.3%. ≤1 s is 30.0% for `g25pg`,
+`g50pg`, `g25c`, `g25pod` and `g_podonly` (identical to main) and 26.7%
+for `g25`, `g50`, `g25gap25` (one edge). So on owner truth the gated
+snap is neutral: it no longer hurts (Exp 21b: 4.43 s; Exp 21c: 26.7%),
+but nothing improves, and POD_MERGE alone changes nothing there.
+
+**Edges that moved** (labels found by both sides; start and end counted
+separately; "lost/gained" = crossed the 1 s line):
+
+| config vs main | moved | closer | farther | lost ≤1 s | gained ≤1 s |
+|---|---|---|---|---|---|
+| ungated SNAP 0.25 (Exp 21c) | 92 | 34 | 58 | 18 | 5 |
+| `g25` | 26 | 12 | 14 | 2 | 2 |
+| `g25pg` | 20 | 8 | 12 | 2 | 1 |
+| `g50` | 29 | 11 | 18 | 3 | 1 |
+| `g50pg` | 25 | 9 | 16 | 3 | 1 |
+| `g25c` | 11 | 4 | 7 | 0 | 1 |
+| `g25gap25` | 16 | 10 | 6 | 0 | 1 |
+| `g25pod` | 24 | 10 | 14 | 2 | 2 |
+| `g_podonly` | 4 | 2 | 2 | 0 | 1 |
+| `g25pod` vs `g_podonly` (the snap's own effect) | 20 | 8 | 12 | 2 | 1 |
+
+**What it shows.**
+1. The gate removes the damage: moved edges fall from 92 to 11-29 and
+   within-1 s losses from 18 to 0-3. The ≤1 s loss of Exp 21b/21c is gone.
+2. The gate also removes almost all of the benefit. Among edges that
+   still move, closer and farther are roughly even (12/14 for `g25`;
+   `g25gap25` is the only config clearly net-closer, 10/6). The snap on
+   top of POD_MERGE moves 20 edges, 8 closer and 12 farther, for a net
+   gain of one within-1 s edge.
+3. The one config that passes the rule on all-24, `g25pod`, gets its
+   gain from POD_MERGE, not from the snap: `g_podonly` already gives
+   75 / 31 FP / 6.1 / 25.3%. The snap adds one more label found, FP
+   31 → 30 and median 6.1 → 5.7, within 1-2 edges of noise, and costs
+   0.3 pt of ≤1 s.
+4. POD_MERGE's own FP is +3 on all-24 (+10.7%, at the limit of the rule)
+   and +1 on the stable-5; its median gain does not show up on owner truth
+   (no change).
+
+**A/B verdict.** No configuration improves both SB all-24 and owner truth.
+`g25pod` passes SB all-24 and the shared-label check (median 5.7 vs
+6.7, ≤1 s 25.7% vs 25.7%), is neutral on owner truth (median equal, ≤1 s
+equal), and fails strict reading on stable-5 (≤1 s −3.0 pt = one edge;
+p90 +5.3 s from POD_MERGE). The differences behind that pass are one or two
+labels or edges out of 102, with tuning and scoring on the same set.
+
+**Recommendation recorded.** Snap gating works as a harm fix but the sound-change snap
+has no demonstrated benefit even when gated, so no snap flag should be enabled.
+POD_MERGE is the part with a possible small recall/median gain; it needs a
+held-out check (and an FP look) before it is considered separately.
+
 ## Experiment 23 — port leftover PR #1 / PR #4 behaviour onto main (2026-12-04, flags OFF)
 
 PRs #1 (`blab-validation`) and #4 (`fix/p1-bugs`) were opened in November, before
