@@ -1,0 +1,278 @@
+{
+ "286": [
+  {
+   "label": "Progressive",
+   "kind": "dynamic",
+   "owner": [
+    0,
+    56
+   ],
+   "mapped": [
+    81.3,
+    18.36
+   ],
+   "n_match": [
+    9,
+    42
+   ]
+  },
+  {
+   "label": "Ghostbed",
+   "kind": "host_read",
+   "owner": [
+    907,
+    1010
+   ],
+   "mapped": [
+    869.36,
+    972.36
+   ],
+   "n_match": [
+    79,
+    159
+   ]
+  },
+  {
+   "label": "Got Junk",
+   "kind": "dynamic",
+   "owner": [
+    1421,
+    1452
+   ],
+   "mapped": [
+    1383.42,
+    1413.78
+   ],
+   "n_match": [
+    80,
+    79
+   ]
+  },
+  {
+   "label": "Manscaped",
+   "kind": "host_read",
+   "owner": [
+    2005,
+    2114
+   ],
+   "mapped": [
+    1966.76,
+    2075.8
+   ],
+   "n_match": [
+    150,
+    139
+   ]
+  },
+  {
+   "label": "Ozempic",
+   "kind": "dynamic",
+   "owner": [
+    2419,
+    2449
+   ],
+   "mapped": [
+    2380.8,
+    2410.72
+   ],
+   "n_match": [
+    53,
+    74
+   ]
+  },
+  {
+   "label": "NOBL",
+   "kind": "host_read",
+   "owner": [
+    2955,
+    3063
+   ],
+   "mapped": [
+    2916.72,
+    3024.72
+   ],
+   "n_match": [
+    122,
+    55
+   ]
+  },
+  {
+   "label": "Leaf Filter",
+   "kind": "dynamic",
+   "owner": [
+    3589,
+    3620
+   ],
+   "mapped": [
+    3597.24,
+    3580.82
+   ],
+   "n_match": [
+    85,
+    69
+   ]
+  },
+  {
+   "label": "SuperPower",
+   "kind": "host_read",
+   "owner": [
+    4051,
+    4151
+   ],
+   "mapped": [
+    4011.8,
+    4111.82
+   ],
+   "n_match": [
+    180,
+    147
+   ]
+  },
+  {
+   "label": "Perfect Jean",
+   "kind": "host_read",
+   "owner": [
+    5119,
+    5224
+   ],
+   "mapped": [
+    5109.88,
+    5214.88
+   ],
+   "n_match": [
+    166,
+    122
+   ]
+  }
+ ],
+ "287": [
+  {
+   "label": "Progressive",
+   "kind": "dynamic",
+   "owner": [
+    0,
+    57
+   ],
+   "mapped": [
+    32.12,
+    215.4
+   ],
+   "n_match": [
+    12,
+    13
+   ]
+  },
+  {
+   "label": "AG1",
+   "kind": "host_read",
+   "owner": [
+    977,
+    1102
+   ],
+   "mapped": [
+    949.06,
+    1074.06
+   ],
+   "n_match": [
+    157,
+    118
+   ]
+  },
+  {
+   "label": "Leaf Filter",
+   "kind": "dynamic",
+   "owner": [
+    1571,
+    1600
+   ],
+   "mapped": [
+    1554.1,
+    1571.64
+   ],
+   "n_match": [
+    77,
+    105
+   ]
+  },
+  {
+   "label": "Ridge",
+   "kind": "host_read",
+   "owner": [
+    1889,
+    1928
+   ],
+   "mapped": [
+    1860.62,
+    1899.64
+   ],
+   "n_match": [
+    185,
+    185
+   ]
+  },
+  {
+   "label": "Leaf Filter",
+   "kind": "dynamic",
+   "owner": [
+    2651,
+    2710
+   ],
+   "mapped": [
+    2622.64,
+    2651.94
+   ],
+   "n_match": [
+    117,
+    96
+   ]
+  },
+  {
+   "label": "Poncho",
+   "kind": "host_read",
+   "owner": [
+    2828,
+    2898
+   ],
+   "mapped": [
+    2769.92,
+    2839.92
+   ],
+   "n_match": [
+    175,
+    150
+   ]
+  },
+  {
+   "label": "Stop Box",
+   "kind": "host_read",
+   "owner": [
+    3710,
+    3761
+   ],
+   "mapped": [
+    3651.92,
+    3702.92
+   ],
+   "n_match": [
+    168,
+    194
+   ]
+  },
+  {
+   "label": "Hexclad",
+   "kind": "host_read",
+   "owner": [
+    4587,
+    4688
+   ],
+   "mapped": [
+    4558.76,
+    4659.76
+   ],
+   "n_match": [
+    161,
+    168
+   ]
+  }
+ ]
+}

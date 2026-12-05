@@ -1340,3 +1340,233 @@ def test_bumper_runs_find_a_repeated_sting():
     runs = rp._bumper_refine(F, F, rp._bumper_diag_runs(t, r, lag), True)
     spans = sorted((round(a), round(b)) for a, b, _ in runs)
     assert (20, 26) in spans and (80, 86) in spans
+def test_soundchange_curve_peaks_at_a_splice():
+    import pytest
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(0)
+    sr = 16000
+    t = np.arange(600 * sr) / sr
+    audio = (0.05 * rng.standard_normal(len(t))).astype(np.float32)
+    # 'ad' 300-360 s: a loud tone + different noise colour
+    seg = slice(300 * sr, 360 * sr)
+    audio[seg] = (0.3 * np.sin(2 * np.pi * 440 * t[seg])
+                  + 0.01 * rng.standard_normal(60 * sr)).astype(np.float32)
+    feats = rp._spec_per_second(audio)
+    assert feats.shape == (600, 82)
+    c = rp._soundchange_curve(feats)
+    top = set(int(i) for i in np.argsort(-c)[:6])
+    assert any(abs(i - 300) <= 1 for i in top) and any(abs(i - 360) <= 1 for i in top)
+
+
+def test_soundchange_snap_moves_to_nearby_change_only():
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200)
+    c[300] = 5.0   # strong change near the start edge
+    c[700] = 5.0   # strong change far from any edge
+    c += np.linspace(0, 0.01, 1200)  # break ties
+    out = rp._soundchange_snap_edges([(304.0, 400.0, "acme")], None, curve=c)
+    assert out == [(300.0, 400.0, "acme")]
+    # no strong change within SOUNDCHANGE_SNAP_S of either edge: unchanged
+    out = rp._soundchange_snap_edges([(500.0, 560.0, "acme")], None, curve=c)
+    assert out == [(500.0, 560.0, "acme")]
+    # never crosses into the previous block
+    out = rp._soundchange_snap_edges([(250.0, 302.0, "a"), (308.0, 400.0, "b")], None, curve=c)
+    assert out[1][0] == 308.0 or out[1][0] >= out[0][1]
+
+
+def test_soundchange_snap_grows_less_than_it_shrinks():
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    c[292] = 5.0  # 8 s before the start: outward, beyond SOUNDCHANGE_SNAP_OUT_S
+    c[408] = 5.0  # 8 s before the end: inward, within SOUNDCHANGE_SNAP_S
+    out = rp._soundchange_snap_edges([(300.0, 416.0, "acme")], None, curve=c)
+    assert out == [(300.0, 408.0, "acme")]
+
+
+def test_soundchange_trim_start_skips_ad_text():
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    c[330] = 9.0  # very strong change 30 s into the block
+    talk = [(300.0 + i, 300.6 + i, "and that was our story today") for i in range(0, 30, 2)]
+    ad = [(331.0 + i, 331.6 + i, "acme") for i in range(0, 60, 2)]
+    words = talk + ad
+    nw = rp.norm_words(words)
+    out = rp._soundchange_trim_starts([(300.0, 400.0, "acme")], c, words, nw, [])
+    assert out == [(330.0, 400.0, "acme")]
+    # same change, but the trimmed-off part is a spoken URL: keep the start
+    words2 = [(300.0 + i, 300.6 + i, "acme.com") for i in range(0, 30, 2)] + ad
+    out = rp._soundchange_trim_starts([(300.0, 400.0, "acme")], c, words2, rp.norm_words(words2), [])
+    assert out == [(300.0, 400.0, "acme")]
+
+
+def test_soundchange_podguard_keeps_inward_ad_text(monkeypatch):
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    c[306] = 5.0  # change 6 s inside the block start (seam between two ads)
+    url = [(300.0 + i, 300.6 + i, "acme.com") for i in range(0, 6, 2)]
+    ad = [(307.0 + i, 307.6 + i, "zork") for i in range(0, 90, 2)]
+    words = url + ad
+    nw = rp.norm_words(words)
+    monkeypatch.setattr(rp, "SOUNDCHANGE_PODGUARD", False)
+    assert rp._soundchange_snap_edges([(300.0, 400.0, "x")], None, curve=c, words=words, nw=nw)[0][0] == 306.0
+    monkeypatch.setattr(rp, "SOUNDCHANGE_PODGUARD", True)
+    assert rp._soundchange_snap_edges([(300.0, 400.0, "x")], None, curve=c, words=words, nw=nw)[0][0] == 300.0
+    # plain show talk before the change: the inward snap still happens
+    talk = [(300.0 + i, 300.6 + i, "and that was our story today") for i in range(0, 6, 2)]
+    w2 = talk + ad
+    assert rp._soundchange_snap_edges([(300.0, 400.0, "x")], None, curve=c, words=w2, nw=rp.norm_words(w2))[0][0] == 306.0
+
+
+def test_pod_promote_and_merge():
+    talk = [(float(i), i + 0.6, "and that was our story today") for i in range(0, 1000, 2)]
+    nw = rp.norm_words(talk)
+    blocks = [(100.0, 160.0, "a"), (163.0, 220.0, "b"), (600.0, 660.0, "c")]
+    cands = [(222.0, 270.0, "zork", "url"),     # next to an accepted block: promoted
+             (800.0, 850.0, "lone", "url")]     # isolated: stays a suspect
+    out = rp._pod_promote_and_merge(blocks, cands, talk, nw, [])
+    assert [(s, e) for s, e, _ in out] == [(100.0, 270.0), (600.0, 660.0)]
+
+
+def test_pod_merge_strict_needs_sponsorship_language(monkeypatch):
+    talk = [(float(i), i + 0.6, "and that was our story today") for i in range(0, 1000, 2)]
+    nw = rp.norm_words(talk)
+    blocks = [(100.0, 160.0, "a")]
+    cands = [(162.0, 210.0, "showsite", "url")]  # bare URL next to an ad (e.g. contact address)
+    monkeypatch.setattr(rp, "POD_MERGE_STRICT", True)
+    out = rp._pod_promote_and_merge(blocks, cands, talk, nw, [])
+    assert [(s, e) for s, e, _ in out] == [(100.0, 160.0)]
+
+
+def test_pod_merge_strict_accepted_gap_and_end_tighten(monkeypatch):
+    monkeypatch.setattr(rp, "POD_MERGE_STRICT", True)
+    talk = [(float(i), i + 0.6, "and that was our story today") for i in range(0, 1000, 2)]
+    nw = rp.norm_words(talk)
+    # accepted blocks 5 s apart with plain talk between: stay separate
+    out = rp._pod_promote_and_merge([(100.0, 160.0, "a"), (165.0, 220.0, "b")], [], talk, nw, [])
+    assert len(out) == 2
+    # touching accepted blocks merge
+    out = rp._pod_promote_and_merge([(100.0, 160.0, "a"), (160.5, 220.0, "b")], [], talk, nw, [])
+    assert [(s, e) for s, e, _ in out] == [(100.0, 220.0)]
+    # a promoted break ends at its last URL phrase + pad, not at the suspect end
+    words = ([(300.0 + i, 300.6 + i, "this episode is brought to you by zork") for i in range(0, 4, 2)]
+             + [(304.0 + i, 304.6 + i, "great stuff") for i in range(0, 30, 2)]
+             + [(334.0, 334.6, "zork.com")]
+             + [(340.0 + i, 340.6 + i, "and that was our story today") for i in range(0, 20, 2)])
+    nw2 = rp.norm_words(words)
+    out = rp._pod_promote_and_merge([(240.0, 299.0, "a")], [(300.0, 358.0, "zork", "url")], words, nw2, [])
+    assert len(out) == 1 and abs(out[0][1] - 335.1) < 0.01
+
+
+def test_soundchange_snap_and_trim_respect_floor():
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    floor = rp.HEATMAP_MIN_AD_LEN
+    s0, e0 = 300.0, 300.0 + floor + 4
+    c[int(s0) + 8] = 5.0  # inward change would leave the block below the floor
+    out = rp._soundchange_snap_edges([(s0, e0, "acme")], None, curve=c)
+    assert out[0][1] - out[0][0] >= floor
+    talk = [(s0 + i, s0 + i + 0.6, "and that was our story today") for i in range(0, 30, 2)]
+    out = rp._soundchange_trim_starts([(s0, e0, "acme")], c, talk, rp.norm_words(talk), [])
+    assert out[0][1] - out[0][0] >= floor
+
+
+def test_soundchange_hop_env_parsing():
+    f = rp._soundchange_hop_from_env
+    assert f(None) == 1.0 and f("") == 1.0 and f("abc") == 1.0 and f("0") == 1.0
+    assert f("1") == 1.0 and f("0.5") == 0.5 and f("0.25") == 0.25 and f("0.1") == 0.1
+    assert f("0.3") == 1.0 and f("2") == 1.0 and f("0.125") == 1.0   # unsupported: original grid
+    assert rp.SOUNDCHANGE_HOP == 1.0  # default (flag unset in the test env)
+
+
+def test_spec_hop_default_is_the_per_second_grid():
+    import pytest
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(1)
+    audio = (0.05 * rng.standard_normal(16000 * 70)).astype(np.float32)
+    a = rp._spec_per_second(audio)
+    assert np.array_equal(a, rp._spec_per_second(audio, hop=1.0))
+    b = rp._spec_per_second(audio, hop=0.25)
+    assert b.shape == (280, 82) and a.shape == (70, 82)
+
+
+def test_soundchange_curve_resolves_a_half_second_splice(monkeypatch):
+    import pytest
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(0)
+    sr = 16000
+    t = np.arange(600 * sr) / sr
+    audio = (0.05 * rng.standard_normal(len(t))).astype(np.float32)
+    seg = slice(int(300.5 * sr), int(360.5 * sr))   # splices fall mid-second
+    audio[seg] = (0.3 * np.sin(2 * np.pi * 440 * t[seg])
+                  + 0.01 * rng.standard_normal(seg.stop - seg.start)).astype(np.float32)
+    monkeypatch.setattr(rp, "SOUNDCHANGE_HOP", 0.25)
+    c = rp._soundchange_curve(rp._spec_per_second(audio, hop=0.25))
+    assert len(c) == 2400
+    top = [int(i) * 0.25 for i in np.argsort(-c)[:8]]
+    assert any(abs(x - 300.5) <= 0.5 for x in top) and any(abs(x - 360.5) <= 0.5 for x in top)
+
+
+def test_soundchange_snap_and_trim_land_between_seconds(monkeypatch):
+    import pytest
+    np = pytest.importorskip("numpy")
+    monkeypatch.setattr(rp, "SOUNDCHANGE_HOP", 0.25)
+    c = np.zeros(4800) + np.linspace(0, 0.01, 4800)
+    c[int(300.5 / 0.25)] = 5.0   # strong change at 300.5 s
+    out = rp._soundchange_snap_edges([(304.0, 400.0, "acme")], None, curve=c)
+    assert out == [(300.5, 400.0, "acme")]
+    # outside the search window nothing moves
+    out = rp._soundchange_snap_edges([(320.0, 400.0, "acme")], None, curve=c)
+    assert out == [(320.0, 400.0, "acme")]
+    # trim lands on the sub-second peak when the trimmed part has no ad text
+    c2 = np.zeros(4800) + np.linspace(0, 0.01, 4800)
+    c2[int(318.75 / 0.25)] = 9.0
+    talk = [(300.0 + i, 300.6 + i, "and that was our story today") for i in range(0, 18, 2)]
+    out = rp._soundchange_trim_starts([(300.0, 400.0, "acme")], c2, talk, rp.norm_words(talk), [])
+    assert out[0][0] == 318.75
+
+
+def test_soundchange_snap_gate_keeps_edges_on_a_pause(monkeypatch):
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    c[302] = 5.0  # strong change 2 s inside the start edge
+    # words with a 0.8 s gap at 299.6-300.4 (the current start sits in it)
+    words = [(290.0 + i * 0.4, 290.3 + i * 0.4, "talk") for i in range(24)]  # to ~299.6
+    words += [(300.4 + i * 0.4, 300.7 + i * 0.4, "ad") for i in range(200)]
+    nw = rp.norm_words(words)
+    blk = [(300.0, 400.0, "acme")]
+    # gate off: original behaviour, the edge snaps to 302
+    assert rp._soundchange_snap_edges(blk, None, curve=c, words=words, nw=nw)[0][0] == 302.0
+    monkeypatch.setattr(rp, "SOUNDCHANGE_SNAP_GATE", True)
+    # gate on: the edge already sits in a >=0.5 s word gap, so it stays
+    assert rp._soundchange_snap_edges(blk, None, curve=c, words=words, nw=nw)[0][0] == 300.0
+    # an edge mid-speech (no gap, no silence) may still move
+    blk2 = [(301.0, 400.0, "acme")]
+    words2 = [(290.0 + i * 0.3, 290.3 + i * 0.3, "w") for i in range(400)]
+    out = rp._soundchange_snap_edges(blk2, None, curve=c, words=words2, nw=rp.norm_words(words2))
+    assert out[0][0] == 302.0
+    # a detected silence also anchors the edge
+    out = rp._soundchange_snap_edges(blk2, None, curve=c, words=words2, nw=rp.norm_words(words2),
+                                     silences=[(300.5, 301.5)])
+    assert out[0][0] == 301.0
+
+
+def test_soundchange_snap_maxmove_cap(monkeypatch):
+    import pytest
+    np = pytest.importorskip("numpy")
+    c = np.zeros(1200) + np.linspace(0, 0.01, 1200)
+    c[303] = 5.0
+    assert rp._soundchange_snap_edges([(300.0, 400.0, "a")], None, curve=c)[0][0] == 303.0
+    monkeypatch.setattr(rp, "SOUNDCHANGE_SNAP_MAXMOVE", 1.5)
+    assert rp._soundchange_snap_edges([(300.0, 400.0, "a")], None, curve=c)[0][0] == 300.0
+    assert rp._soundchange_snap_edges([(302.0, 400.0, "a")], None, curve=c)[0][0] == 303.0
+
+
+def test_soundchange_gate_defaults_off():
+    assert rp.SOUNDCHANGE_SNAP_GATE is False and rp.SOUNDCHANGE_SNAP_MAXMOVE is None
+    assert rp._env_float("PAD_DOES_NOT_EXIST", 0.5) == 0.5
