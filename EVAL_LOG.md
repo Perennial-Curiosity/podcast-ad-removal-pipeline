@@ -2530,6 +2530,62 @@ Why the DAI numbers and entry 19 differ:
 
 Scripts and outputs: `eval/owner_ab/`.
 
+### Experiment 21b — refresh of the sound-change flags on main 7362fb9 (2026-12-04)
+
+Re-measurement of PR #13 after merging main (#5, #10, #11, #12, #15) into the branch.
+Baseline = current main (`p13_main`); `p13_off` = this branch with every flag unset.
+
+**Flag-off identity.** `run_sb.py` (sponsors from description + Patreon, silences 0.8 s, ID3 chapters) on
+all 24 cached SponsorBlock transcripts in `/workspace/sb25/ep`, main vs branch with no `PAD_*` flags:
+block JSON byte-identical on 24/24 episodes and the detector logs identical (timestamps stripped).
+No Whisper run. Unit tests: 122 pass (main alone: 113).
+
+**SponsorBlock-25** (24 episodes, 102 labels; labels unshifted on today's audio). Within-1 s is on the
+0.1 s-rounded per-edge errors used by `sb_score.py`.
+
+| config (flags on) | found / 102 | FP | median | ≤1 s | ≤2 s | p90 | A/B rule |
+|---|---|---|---|---|---|---|---|
+| main = branch, flags off | 74 | 28 | 6.7 | 24.3% | 33.8% | 44.1 | – |
+| `SOUNDCHANGE_SNAP` | 72 | 30 | 6.6 | 13.9% | 30.6% | 43.8 | FAIL (≤1 s −10.4 pt) |
+| + `SOUNDCHANGE_TRIM` | 72 | 30 | 6.6 | 13.9% | 30.6% | 43.8 | FAIL (identical to snap on this set) |
+| + `SOUNDCHANGE_PODGUARD` | 74 | 28 | 6.7 | 12.8% | 28.4% | 43.8 | FAIL (median not better, ≤1 s −11.5 pt) |
+| + `POD_MERGE` | 75 | 31 | 6.1 | 14.0% | 29.3% | 43.8 | FAIL (≤1 s −10.3 pt, FP +11%) |
+| + `POD_MERGE_STRICT` | 74 | 32 | 6.3 | 13.5% | 29.1% | 43.6 | FAIL (≤1 s −10.8 pt, FP +14%) |
+
+Stable-5 (SN1096, SN1097, Lex 499, 99pi, Acquired; 23 labels, 17 found by every config):
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 |
+|---|---|---|---|---|---|---|
+| flags off | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| snap / snap+trim | 17 | 6 | 5.2 | 11.8% | 26.5% | 32.6 |
+| + podguard | 17 | 6 | 4.9 | 11.8% | 26.5% | 32.6 |
+| + pod merge | 17 | 7 | 4.9 | 11.8% | 26.5% | 35.5 |
+| + pod merge strict | 17 | 6 | 4.9 | 11.8% | 26.5% | 32.6 |
+
+On the stable-5 the rule passes for snap/trim/podguard (median equal or better, ≤1 s holds, no recall or FP
+change) and ≤2 s improves by 6 pt. Pod merge raises p90 and FP by one block, and strict removes the FP again.
+
+Labels found by both flags-on and flags-off (72–74 of them; rounded errors): ≤1 s falls from 25.7% to
+13.5–14.6%, so the all-24 drop is not dilution by newly found labels. It is real.
+
+**Owner truth, Unsubscribe 286/287 (17 ads, same marks as Exp 21):**
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 | signed start / end | A/B rule |
+|---|---|---|---|---|---|---|---|---|
+| main = branch, flags off | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.7 | −4.93 / +5.34 | – |
+| snap, snap+trim | 15/17 | 5 | 4.43 | 20.0% | 36.7% | 20.5 | −5.02 / +5.60 | FAIL |
+| + podguard, + pod merge, + strict | 15/17 | 5 | 4.43 | 26.7% | 40.0% | 20.6 | −5.59 / +5.60 | FAIL |
+
+Host-read 10 only: median 3.0 → 4.07, ≤1 s 25% → 15% (snap) or 20% (podguard and up). Dynamic 7 only:
+median unchanged at 11.17, ≤1 s 40% → 30% (snap) or 40% (podguard and up).
+
+**Verdict.** No flag combination passes the A/B rule on SB all-24 or on owner truth. The stable-5 and ≤2 s
+gains are real but the ≤1 s loss is what the project optimises for. Likely cause: the change-point curve is
+built from per-second statistics, so a snapped edge can only land on a whole-second grid and often
+lands 1–2 s from the word-level edge the baseline already found. A sub-second hop (e.g. 0.25 s) would be the
+first thing to try; the flags stay off until that is measured. The branch is safe to merge as dormant code
+because flag-off output is byte-identical to main.
+
 ## Experiment 23 — port leftover PR #1 / PR #4 behaviour onto main (2026-12-04, flags OFF)
 
 PRs #1 (`blab-validation`) and #4 (`fix/p1-bugs`) were opened in November, before
