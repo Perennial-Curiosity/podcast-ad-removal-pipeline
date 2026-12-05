@@ -2790,6 +2790,236 @@ has no demonstrated benefit even when gated, so no snap flag should be enabled.
 POD_MERGE is the part with a possible small recall/median gain; it needs a
 held-out check (and an FP look) before it is considered separately.
 
+## Experiment 22 — repeat-ad detector: ad copy that recurs across a show's episodes (2026-11-29, flag OFF)
+
+Question: Exp 19 showed most exact cross-episode repeats near ad edges
+are *ad copy* (one DAI campaign served to many episodes of a show). Can
+those repeats find whole missed breaks? Same features, library and
+runs as Exp 19 (`_bumper_runs`, library only). `PAD_REPEAT_ADS=1`
+(default off; independent of `PAD_BUMPER_ANCHOR`).
+
+Rule (`_repeat_ad_blocks`, after the final snap / anchor): merge library
+repeat runs with gaps ≤ 4 s into segments. A segment counts as ad copy
+only if all of the following hold:
+- It is 15–180 s long.
+- It is shared by ≥ 2 library episodes.
+- Its own words (±2 s) carry a sponsor / promo / URL cue (`OPEN_CUES`,
+  `_STRONG_COMMERCIAL_PHRASES`, "x dot com", "slash").
+
+If such a segment touches a block, that block grows to cover it (capped
+at `MAX_AD_LEN`). Otherwise the segment becomes a new `repeat-ad` block.
+Within-episode repeats never count.
+
+### Separating ad copy from recurring show audio (DAI, diff+supp GT, 6-episode library)
+
+- Share of ad time that recurs in the library: 20–64% per show (Prof G
+  0%). Share of non-ad time: 0–4%, except the Daily Show at 29%, where
+  ~370 s of show segments and its "You're listening to Comedy Central"
+  intro recur across episodes.
+- The cue requirement removes all of that show audio: Daily Show 60–91,
+  106–476, 1866–1879, 1959–1984; Radiolab 106–125 and 1485–1509
+  ("Leadership support…" credits); Athletic 149–159 and 1875–1923
+  sign-off. None of these has a sponsor/URL cue, and most are under 15 s.
+- V4V hosts (library = the other raw episodes of the same show): 0 new
+  blocks. With a single library episode, a No Agenda show promo
+  (9725–9743, has "dot com") would fire. The ≥ 2-episode rule stops it.
+
+### Targets (missed breaks under diff+supp)
+
+| break | recurs in library | result |
+|---|---|---|
+| Science Vs 134–259 (Chase + Zepbound) | 100% (126–269, 6 eps) | **found**, 126.4–268.6 (edges −7.6 / +9.6 s) |
+| Radiolab 891–1064 (BetterHelp + Odoo …) | 43% (887–966, 3 eps) | **found**: block 966–996 grows to 887–996 (end still −68 s) |
+| Athletic 1368–1482 | 29% (1449–1489) | new block 1449–1489 covers 33 s of 114 → FP, still a miss |
+| Athletic 0–120 (Dell + Apollo) | 17% | already split-detected; no change |
+| Daily Show Carvana 0–32 | 0% | not repeated, miss |
+| Daily Show McDonald's 1913–1931 | 11% | not repeated, miss |
+
+### DAI (offline on ba-v2 predictions; confirmed by gate run below)
+
+| GT mode | variant | cov F1 | P / R | TP/FP/FN | signed start | abs start / end | ≤ 2 s |
+|---|---|---|---|---|---|---|---|
+| diff+supp | Exp 19 (ba-v2) | 82.1 | 85.2 / 79.3 | 23/4/6 | −2.09 | 12.74 / 2.99 | 43% |
+| diff+supp | + repeat ads | **86.2** | 86.2 / **86.2** | 25/4/4 | −2.38 | 12.19 / 5.84 | 40% |
+| diff | Exp 19 (ba-v2) | 77.3 | 63.0 / 100 | 17/10/0 | −10.18 | 13.83 / 5.14 | 38% |
+| diff | + repeat ads | 73.9 | 58.6 / 100 | 17/12/0 | −10.18 | 13.83 / 5.14 | 38% |
+
+Per genre, cov F1 diff+supp: health 80 → 100, interviews 67 → 100,
+sports 44 → 40 (the Athletic 1449 partial), others unchanged. In diff
+mode: health 100 → 80 (Science Vs 126–269 is a real ad, but it is
+invisible to the diff key, so it scores as an FP), sports 57 → 50.
+
+### Gates (run `ra-v1`: `PAD_BUMPER_ANCHOR=1 PAD_REPEAT_ADS=1`, base = Exp 19 ba-v2)
+
+| gate | base (ba-v2) | ra-v1 | verdict |
+|---|---|---|---|
+| batch1 notes F1 | 44.6 (27/23/44) | 44.6 | pass (no change) |
+| BLAB 48 | 39.2 | 39.2 | pass (no audio → no-op) |
+| V4V clean FP | 1.71%, 1.11/h | 1.71%, 1.11/h | **pass, 0 new blocks** |
+| snap diagnostic | 5.44/8.78/4.86 | same | pass (no-op) |
+| DAI diff+supp (primary) | 82.1 (23/4/6), R 79.3 | **86.2 (25/4/4), R 86.2** | better; sports 44 → 40 |
+| DAI diff | 77.3 (17/10/0) | 73.9 (17/12/0) | **fails**: health 100 → 80 (GT-blind real ad), sports 57 → 50 |
+| batch2 notes / brands | 40.3 / 50.8 +4.65 | 40.3 / 50.8 +4.65 | pass (no change) |
+
+Not shippable as-is because of the sports drop (the Athletic 1449–1489
+partial block) and the drop in diff mode. The flag stays off. Diff
+mode loses one point for a real ad it cannot see (Science Vs).
+
+### Cost
+
+No extra audio work beyond Exp 19: it reuses the same runs. The cost is
+CPU ≈ 15 CPU-s per audio hour with a 6-episode library (decode 5.8,
+features 0.8, ≈ 1.3 per library episode), and storage of ≈ 3.5 MB per
+audio hour per library episode as float32 (≈ 0.9 MB int8). A 6-episode
+library of 1-hour shows is ≈ 21 MB per show (≈ 5 MB int8).
+
+### Verdict / next
+
+On the honest key (diff+supp) it is a recall gain on real missed breaks
+in two genres, with no new false positives on ad-free shows. The
+weaknesses:
+- Edges come from the repeat runs, not text (end error 2.99 → 5.84 s).
+- Partial repeats (Athletic 1449) create short false blocks.
+
+Next:
+1. Snap repeat-ad edges with the Exp 17 sound-change / pause snap.
+2. Require a segment to cover ≥ 60% of its cue-bearing sentence span, or
+   grow it to the text block, to fix partials like Athletic.
+3. Test with larger libraries (the app will have many episodes).
+4. Port the matching to a ±60 s / hash scheme for phones.
+
+### Experiment 22b and review fixes (Muse, PR #8; run `ra-v4`, 2026-11-29)
+
+Changes (all still behind `PAD_REPEAT_ADS`, default off):
+- **Floors.** `REPEAT_AD_MIN_S` 15 → 30 s (the heat-map floor). A new
+  block must reach 30 s after its cue / candidate extension (15 s within
+  `EDGE_MARGIN` of either end); growth never passes `MAX_AD_LEN`; after
+  the re-snaps any block pushed outside [floor, `MAX_AD_LEN`] goes back
+  to its pre-snap edges.
+- **Second vote.** The audio repeat (+ cue in its words) is one vote. A
+  new block also needs a text vote: an opening cue within −10/+15 s of
+  its start (start moves to the cue), or an overlapping heat-map
+  candidate (block grows to it and takes the candidate's label).
+  Otherwise the segment is dropped. Growing an existing block is
+  unchanged (corroborator use, entry-22 style).
+- **Label.** `repeat-ad` is in `_WEAK_ARTIFACT_NAMES`, the `_merge_slots`
+  artifact set and `GENERIC_AD_TITLES` (normalised `repeatad`), so the
+  chapter is plain "Muse Detected Ad" and the label is never ad identity.
+- **House plugs.** A segment whose words name a configured house plug
+  (`HOUSE_PLUGS` variants, also matched with spaces removed: Whisper
+  writes "pepper box") or a generic self-promo phrase (Patreon, "support
+  the show", merch) neither creates nor grows a block. Tests: a 287-style
+  Pepperbox read and a Patreon read.
+- **Edges.** New / grown blocks are re-snapped (`_snap_block_edges`,
+  then the PR #7 sound-change snap with its pod guard; ported here
+  without pod-merge, flags off for the global path).
+
+DAI (`ra-v4` = Exp 19 + Exp 22, base `ba-v3` = Exp 19):
+
+| GT mode | variant | cov F1 | P / R | TP/FP | median abs edge | within 1 s / 2 s | abs start / end | signed start / end |
+|---|---|---|---|---|---|---|---|---|
+| diff+supp | Exp 19 | 82.1 | 85.2 / 79.3 | 23/4 | 2.23 | 28% / 43% | 12.74 / 2.99 | −2.09 / −2.51 |
+| diff+supp | + Exp 22 | **86.2** | 86.2 / **86.2** | 25/4 | 2.41 | 26% / 42% | 11.97 / 5.86 | −2.17 / −4.62 |
+| diff | Exp 19 | 77.3 | 63.0 / 100 | 17/10 | 2.23 | 24% / 38% | 13.83 / 5.14 | −10.18 / −1.75 |
+| diff | + Exp 22 | 73.9 | 58.6 / 100 | 17/12 | 2.23 | 24% / 38% | 13.83 / 5.14 | −10.18 / −1.75 |
+
+Per genre (diff+supp): health 80 → 100, interviews 67 → 100, sports
+44 → 40. The re-snap did not help: Science Vs is now 132.8–269 (GT
+134–259); the Athletic partial is a 1431.9–1500 block via an overlapping
+text candidate, still < 50% of GT 1368–1482, so an FP. Batch1/2, BLAB and
+the snap diagnostic have no library (no-op). V4V: ra-v1 made 0 new
+blocks and every change here only removes or restricts, so unchanged.
+
+Owner GT (Unsubscribe 286/287, 12 dynamic slots; see Exp 19 and
+`eval/bumper_anchor/owner_unsub/`), Exp 22 alone vs base: recall 1.00 →
+1.00, FP 11 → 11, median 2.92 → 2.92, within 1 s 12.5% → 16.7% (the 287
+post-roll end grew 8209.6 → 8211.6, exactly the slot end), within 2 s
+12.5% → 12.5%. No new block on either episode; nothing at the 287
+Pepperbox plug (an in-conversation mention at ~6086 s on this copy, no
+repeat run there). Exp 19 + 20 = Exp 19.
+
+**Verdict: does not pass the TESTS.md rule** on DAI diff+supp (recall
++0.07 but median edge error 2.23 → 2.41 and within 1 s 28% → 26%), and
+fails diff mode (−3.4 F1, +2 FP: the GT-blind Science Vs ad and the
+Athletic partial). Flag stays off; not proposed for merge. The useful
+part is the corroborator (grow) path; next would be grow-only mode plus
+a better partial rule.
+
+### Experiment 22c — rebased onto main; refreshed onto a9289be (2026-12-04 / 12-05; flag OFF)
+
+PR #9 (`grok/repeat-ads`) was stacked on `grok/bumper-anchor`; main now
+has #5, #10, #11 (music-bed) and #12 (Exp 18/19 repeat-anchor, which
+superseded #8). The first rebase (PR #14) carried only #9's own three
+commits and resolved one conflict in `detect_ad_blocks`, where #9 widened
+the `_bumper_anchor_blocks` call (`PAD_BUMPER_ANCHOR or PAD_REPEAT_ADS`)
+and main added `_final_floor_recheck`.
+
+Refresh onto main a9289be (PR #13 merged: sound-change snap/trim, pod
+guard, pod merge, hop and gate, all flags off): origin/main was merged
+into the branch (no force-push). #14's own copy of the sound-change
+code (flags, `_spec_per_second`, `_soundchange_curve`,
+`_soundchange_snap_edges`, `_soundchange_trim_starts` and the
+`detect_ad_blocks` call) was dropped, so main's version from #13 is the
+only one. One interface change: main's `_soundchange_snap_edges` follows
+`PAD_SOUNDCHANGE_PODGUARD`; it now takes an optional `guard=None`
+argument (None = follow the flag, so default behaviour is unchanged) and
+the repeat-ad re-snap passes `guard=True` as it did in #9. EVAL_LOG:
+#14's Exp 22 / 22b / 22c sit after #13's Exp 21–21d and before main's
+Exp 23. `PAD_REPEAT_ADS` stays off by default. The A/B re-score on main
+a9289be is in the Exp 22d entry below.
+
+### Experiment 22d — refresh onto main a9289be (PR #13 merged), flag-on re-score (2026-12-05)
+
+Main a9289be was merged into `grok/repeat-ads-rebased` (no force-push).
+#14's duplicate sound-change snap was dropped; main's #13 copy is the
+only one. `_soundchange_snap_edges` takes optional `guard=None` (None =
+follow `PAD_SOUNDCHANGE_PODGUARD`, default behaviour unchanged); the
+repeat-ad re-snap still passes `guard=True`. `PAD_REPEAT_ADS` stays off
+by default. 131 unit tests pass (main a9289be: 129). Library for the
+flag-on run: same-show sibling `.npz` features for the 20 SB-25 episodes
+that have at least one sibling in the set (Huberman 8, Modern Wisdom 4,
+Security Now 5, Vergecast 3). 99pi, Acquired, Lex 499 and Unsubscribe
+have no sibling in the set, so the detector is a no-op there.
+
+**Flag-off identity vs main a9289be:** `detect_ad_blocks` on all 24
+cached SponsorBlock-25 transcripts + audio, all `PAD_*` unset: the 24
+block JSONs are byte-identical, and the 24 logs are identical once
+timestamps are ignored. No Whisper was run.
+
+**Owner 286/287** (17 labels; library = other Unsubscribe episodes
+283–290 as in Exp 19/22b): flag off, flag on, and main a9289be are
+identical: 15/17 found, 5 FP, median 3.59 s, 30.0% within 1 s, 43.3%
+within 2 s, p90 20.7 s.
+
+**SponsorBlock all-24 (102 labels) and stable-5 (23 labels):**
+
+| set | config | found | FP | median | within 1 s / 2 s | p90 |
+|---|---|---|---|---|---|---|
+| all-24 | main a9289be | 74 | 28 | 6.7 | 24.3% / 33.8% | 44.1 |
+| all-24 | flag off | 74 | 28 | 6.7 | 24.3% / 33.8% | 44.1 |
+| all-24 | `PAD_REPEAT_ADS=1` | 77 | 31 | 5.4 | 19.5% / 31.2% | 42.2 |
+| stable-5 | main / flag off / flag on | 17 | 6 | 5.2 | 11.8% / 20.6% | 32.6 |
+
+Shared-label rescore (the 74 ads both main and flag-on find; 148 edges):
+
+| set | side | median | within 1 s / 2 s | p90 |
+|---|---|---|---|---|
+| all-24 shared | main | 6.69 | 24.3% / 33.8% | 44.1 |
+| all-24 shared | flag on | 5.76 | 17.6% / 29.7% | 43.6 |
+| stable-5 shared | both | 5.16 | 11.8% / 20.6% | 32.6 |
+
+11 episodes differ under the flag (all 8 Huberman, 2 Modern Wisdom,
+SN 1103). Stable-5 is unchanged (no sibling library for those five, or
+no accepted repeat segment).
+
+**A/B vs main a9289be, all-24:** median improves (6.7 → 5.4) and recall
+rises (74 → 77), but within 1 s falls 24.3% → 19.5% (fails the "improves
+or holds" clause). False blocks 28 → 31 is a 10.7% rise, just over the
+~10% cap. On the 74 shared ads the same pattern holds (median 6.69 →
+5.76, within 1 s 24.3% → 17.6%). Owner and stable-5 are unchanged.
+**Fails the TESTS.md rule. Flag stays off; PR stays a draft / not for
+merge.**
+
 ## Experiment 23 — port leftover PR #1 / PR #4 behaviour onto main (2026-12-04, flags OFF)
 
 PRs #1 (`blab-validation`) and #4 (`fix/p1-bugs`) were opened in November, before

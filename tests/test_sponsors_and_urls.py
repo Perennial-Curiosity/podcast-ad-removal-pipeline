@@ -1340,6 +1340,64 @@ def test_bumper_runs_find_a_repeated_sting():
     runs = rp._bumper_refine(F, F, rp._bumper_diag_runs(t, r, lag), True)
     spans = sorted((round(a), round(b)) for a, b, _ in runs)
     assert (20, 26) in spans and (80, 86) in spans
+
+
+def test_repeat_ad_blocks_need_cue_length_and_two_library_episodes():
+    words = [(101.0, 101.5, "This"), (101.5, 102.0, "episode"), (102.0, 102.5, "is"),
+             (102.5, 103.0, "brought"), (103.0, 103.3, "to"), (103.3, 103.6, "you"),
+             (103.6, 104.0, "by"), (104.0, 104.5, "Acme.")]
+    runs = [(100.0, 130.0, 0.9, 0), (131.0, 160.0, 0.8, 1)]
+    nw = rp.norm_words(words)
+    # Audio repeat + opening cue (two votes): a new block, start on the cue.
+    assert rp._repeat_ad_blocks(words, runs, [], nw=nw) == [(100.0, 160.0, "repeat-ad")]
+    # Audio repeat alone is one vote: no block.
+    assert rp._repeat_ad_blocks(words, runs, []) == []
+    # Recurring show audio with no ad cue (theme, sign-off) is ignored.
+    talk = [(101.0, 101.5, "Welcome"), (101.5, 102.0, "back")]
+    assert rp._repeat_ad_blocks(talk, runs, [], nw=rp.norm_words(talk)) == []
+    # Shared by only one library episode: ignored.
+    assert rp._repeat_ad_blocks(words, [(100.0, 160.0, 0.9, 0)], [], nw=nw) == []
+    # Within-episode repeats (source -1) never count.
+    assert rp._repeat_ad_blocks(words, [(100.0, 130.0, 0.9, -1), (131.0, 160.0, 0.9, -1)], [], nw=nw) == []
+    # Touching an existing block grows it instead of adding one.
+    assert rp._repeat_ad_blocks(words, runs, [(150.0, 200.0, "x")]) == [(100.0, 200.0, "x")]
+
+
+def test_repeat_ad_blocks_floor_label_and_house_plugs():
+    words = [(1001.0, 1001.5, "This"), (1001.5, 1002.0, "episode"), (1002.0, 1002.5, "is"),
+             (1002.5, 1003.0, "brought"), (1003.0, 1003.3, "to"), (1003.3, 1003.6, "you"),
+             (1003.6, 1004.0, "by"), (1004.0, 1004.5, "Acme.")]
+    nw = rp.norm_words(words)
+    # A 25 s mid-episode repeat is below the 30 s heat-map floor.
+    assert rp._repeat_ad_blocks(words, [(1000.0, 1025.0, 0.9, 0), (1000.0, 1025.0, 0.9, 1)], [],
+                                duration=5000, nw=nw) == []
+    # A text candidate is the second vote; its named label is used.
+    runs = [(1000.0, 1020.0, 0.9, 0), (1021.0, 1040.0, 0.9, 1)]
+    talk = [(1001.0, 1001.5, "go"), (1001.5, 1002.0, "to"), (1002.0, 1002.5, "acme.com")]
+    out = rp._repeat_ad_blocks(talk, runs, [], duration=5000, nw=rp.norm_words(talk),
+                               candidates=[(995.0, 1045.0, "url:acme")])
+    assert out == [(995.0, 1045.0, "url:acme")]
+    # 'repeat-ad' is a weak artifact: never ad identity, plain chapter title.
+    assert rp._is_weak_label("repeat-ad") and rp._is_generic_part("repeat-ad")
+    assert rp.ad_chapter_name("repeat-ad", []) is None
+    # House plugs recur like ad copy but are left alone (Unsubscribe 287
+    # Pepperbox read; Patreon reads).
+    hp = [{"label": "Pepperbox", "variants": {"pepperbox", "pepperbox.tv"}}]
+    pep = [(6055.0, 6055.5, "Check"), (6055.5, 6056.0, "out"), (6056.0, 6056.5, "pepperbox.tv"),
+           (6056.5, 6057.0, "slash"), (6057.0, 6057.5, "unsubscribe")]
+    pr = [(6050.0, 6070.0, 0.9, 0), (6071.0, 6090.0, 0.9, 1)]
+    assert rp._repeat_ad_blocks(pep, pr, [], duration=8000, nw=rp.norm_words(pep), house_plugs=hp,
+                                candidates=[(6050.0, 6090.0, "url:pepperbox")]) == []
+    assert rp._repeat_ad_blocks(pep, pr, [(6085.0, 6150.0, "x")], duration=8000,
+                                house_plugs=hp) == [(6085.0, 6150.0, "x")]
+    assert rp._repeat_ad_house_plug("one of my favorite shows on pepper box right now", hp)
+    assert not rp._repeat_ad_house_plug("this episode is brought to you by acme dot com", hp)
+    pat = [(3001.0, 3001.5, "support"), (3001.5, 3002.0, "the"), (3002.0, 3002.5, "show"),
+           (3002.5, 3003.0, "at"), (3003.0, 3003.5, "patreon.com")]
+    assert rp._repeat_ad_blocks(pat, [(3000.0, 3020.0, 0.9, 0), (3021.0, 3040.0, 0.9, 1)], [],
+                                duration=8000, nw=rp.norm_words(pat), house_plugs=[],
+                                candidates=[(3000.0, 3040.0, "url:patreon")]) == []
+
 def test_soundchange_curve_peaks_at_a_splice():
     import pytest
     np = pytest.importorskip("numpy")

@@ -293,6 +293,17 @@ BUMPER_MIN_LEN_S = 2.5
 BUMPER_MAX_MOVE_S = float(os.environ.get("PAD_BUMPER_MAX_MOVE", 5.0))
 BUMPER_USE_SELF = os.environ.get("PAD_BUMPER_SELF", "0") == "1"
 BUMPER_MAX_LIBRARY = 6
+# Repeat-ad detector (Experiment 22, OFF by default; PAD_REPEAT_ADS=1):
+# audio that recurs in other episodes of the show AND has an ad cue in
+# its words becomes a block. Uses the same library as BUMPER_ANCHOR.
+REPEAT_ADS = os.environ.get("PAD_REPEAT_ADS") == "1"
+# 30 s = HEATMAP_MIN_AD_LEN (Muse, PR #8: no sub-floor blocks).
+REPEAT_AD_MIN_S = float(os.environ.get("PAD_REPEAT_AD_MIN", 30.0))
+REPEAT_AD_MAX_S = 180.0
+REPEAT_AD_CUE_BACK_S = 10.0
+REPEAT_AD_CUE_FWD_S = 15.0
+REPEAT_AD_MIN_EPS = int(os.environ.get("PAD_REPEAT_AD_MIN_EPS", 2))
+REPEAT_AD_GAP_S = float(os.environ.get("PAD_REPEAT_AD_GAP", 4.0))
 MUSICBED_ALIGN_S = 20.0
 # Per-episode calibration: the vote is enabled only when the episode's
 # text candidates carry clearly more music than the rest of the episode
@@ -2912,7 +2923,7 @@ def _edge_sharpness(starts, ends, votes, t, side):
 _WEAK_LABEL_METHODS = frozenset(
     {"duplicate", "reverb", "voice", "history-preroll"})
 _WEAK_ARTIFACT_NAMES = frozenset(
-    {"dry-island", "voice-anomaly", "history-prior"})
+    {"dry-island", "voice-anomaly", "history-prior", "repeat-ad"})
 
 
 def _is_generic_part(part):
@@ -3463,7 +3474,7 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
 
         def _artifact(l):
             p = _part(l)
-            return p in ('dry-island', 'voice-anomaly', 'history-prior', 'music-bed') or \
+            return p in ('dry-island', 'voice-anomaly', 'history-prior', 'music-bed', 'repeat-ad') or \
                 _re.fullmatch(r'duplicate-\d+', p) is not None
         for l in labels:
             if _artifact(l):
@@ -4158,8 +4169,12 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
         blocks = _pod_promote_and_merge(blocks, candidates, words, nw, sponsors)
 
     # Repeat-anchor edges (Experiment 19, flag off by default).
-    if BUMPER_ANCHOR:
-        blocks = _bumper_anchor_blocks(mp3_path, sorted(blocks))
+    if BUMPER_ANCHOR or REPEAT_ADS:
+        blocks = _bumper_anchor_blocks(mp3_path, sorted(blocks), words,
+                                       anchor=BUMPER_ANCHOR, repeat_ads=REPEAT_ADS,
+                                       candidates=[tuple(c[:3]) for c in candidates],
+                                       nw=nw, silences=silences, sponsors=sponsors,
+                                       duration=audio_duration or duration)
     # Final floor re-check (C2 for the stages above; Muse review of
     # PR #5): snap / grow / split / refine can move edges inward, and
     # _snap_block_edges has no floor of its own. A block that ends up
@@ -6587,7 +6602,7 @@ def _soundchange_edge_on_pause(t, gap_lo, gap_hi, silences, min_gap, tol):
 
 
 def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, sponsors=None,
-                            silences=None):
+                            silences=None, guard=None):
     """Move each block edge to the nearest strong change-point peak
     (inward within SOUNDCHANGE_SNAP_S, outward within
     SOUNDCHANGE_SNAP_OUT_S; see SOUNDCHANGE_SNAP). Never moves an
@@ -6609,7 +6624,9 @@ def _soundchange_snap_edges(blocks, mp3_path, curve=None, words=None, nw=None, s
     pk = int(round(2.0 / hop))  # local-peak half-window (2 s)
     th = np.percentile(c, SOUNDCHANGE_PCT)
 
-    guard = SOUNDCHANGE_PODGUARD and words is not None
+    # guard=None follows PAD_SOUNDCHANGE_PODGUARD; the repeat-ad re-snap
+    # (PAD_REPEAT_ADS) passes guard=True for the blocks it creates.
+    guard = (SOUNDCHANGE_PODGUARD if guard is None else guard) and words is not None
     gate = SOUNDCHANGE_SNAP_GATE
     gap_lo = gap_hi = None
     if gate and words:
@@ -7028,8 +7045,8 @@ def _bumper_runs(mp3_path, use_self=None):
     runs = []
     if use_self:
         t, r, lag = _bumper_best_match(Fq, Fq, True)
-        runs += _bumper_refine(Fq, Fq, _bumper_diag_runs(t, r, lag), True)
-    for p in _bumper_library(mp3_path):
+        runs += [x + (-1,) for x in _bumper_refine(Fq, Fq, _bumper_diag_runs(t, r, lag), True)]
+    for k, p in enumerate(_bumper_library(mp3_path)):
         try:
             Fc = _bumper_load(p)
         except Exception as exc:
@@ -7038,8 +7055,119 @@ def _bumper_runs(mp3_path, use_self=None):
         if len(Fc) < BUMPER_WIN * 4:
             continue
         t, r, lag = _bumper_best_match(Fq, Fc, False)
-        runs += _bumper_refine(Fq, Fc, _bumper_diag_runs(t, r, lag), False)
+        runs += [x + (k,) for x in _bumper_refine(Fq, Fc, _bumper_diag_runs(t, r, lag), False)]
     return runs
+
+
+_REPEAT_AD_URL = re.compile(r"\b[a-z0-9-]{2,}\s?(?:\.|dot)\s?(?:com|org|net|io|ai|co)\b|\bslash\b")
+# Show's own platforms/memberships (house plugs) recur in every episode
+# just like ad copy. They are left to the existing house-plug handling
+# (configured HOUSE_PLUGS variants + these generic phrases): a repeat
+# segment naming one neither creates nor grows a block (Muse, PR #8:
+# Unsubscribe 287 Pepperbox read at ~6055-6085 s, Patreon reads).
+_REPEAT_AD_HOUSE = (
+    "patreon", "become a patron", "support the show", "support this show",
+    "support us on", "our merch", "merch store", "our membership",
+)
+
+
+def _repeat_ad_cue(text):
+    t = " " + text.lower() + " "
+    if any(c in t for c in OPEN_CUES) or any(c in t for c in _STRONG_COMMERCIAL_PHRASES):
+        return True
+    return bool(_REPEAT_AD_URL.search(t))
+
+
+def _repeat_ad_house_plug(text, house_plugs=None):
+    t = " " + text.lower() + " "
+    if any(p in t for p in _REPEAT_AD_HOUSE):
+        return True
+    # Whisper splits names ("pepper box"): also match with spaces removed.
+    flat = re.sub(r"[^a-z0-9.]", "", t)
+    for hp in (HOUSE_PLUGS if house_plugs is None else house_plugs):
+        for v in hp.get("variants", ()):
+            v = v.lower()
+            if re.search(r"\b" + re.escape(v) + r"\b", t) or \
+                    (len(v) >= 6 and re.sub(r"[^a-z0-9.]", "", v) in flat):
+                return True
+    return False
+
+
+def _repeat_ad_floor(s, e, duration):
+    """Length floor for a repeat-ad block: the 30 s heat-map floor, or the
+    15 s edge-spot floor within EDGE_MARGIN of either episode end."""
+    edge = s <= EDGE_MARGIN or (duration is not None and e >= duration - EDGE_MARGIN)
+    return EDGE_MIN_AD_LEN if edge else HEATMAP_MIN_AD_LEN
+
+
+def _repeat_ad_blocks(words, runs, blocks, duration=None, candidates=None, nw=None,
+                      house_plugs=None):
+    """Blocks from audio that recurs in other episodes of the show
+    (Experiment 22, PAD_REPEAT_ADS=1). Library runs (other episodes only,
+    never self-repeats) are merged into segments. A segment is used only
+    if it is REPEAT_AD_MIN_S..REPEAT_AD_MAX_S long, recurs in at least
+    REPEAT_AD_MIN_EPS library episodes, carries a sponsor / URL / promo
+    cue in its own words, and does not name a house plug.
+    - Touching a block: grows it (never past MAX_AD_LEN).
+    - Otherwise a new block needs a second, text vote (Muse, PR #8: the
+      audio repeat alone is one method): an opening cue at its start
+      (start moves to the cue) or an overlapping text candidate (grow to
+      it, take its label). It must reach the 30 s heat-map floor (15 s
+      at the episode edges). Its label is the candidate's, or the weak
+      artifact 'repeat-ad' (plain 'Muse Detected Ad', never ad identity).
+    Returns the full block list."""
+    segs = []
+    for x in sorted((r for r in runs if len(r) < 4 or r[3] >= 0), key=lambda r: r[0]):
+        src = x[3] if len(x) > 3 else 0
+        if segs and x[0] - segs[-1][1] <= REPEAT_AD_GAP_S:
+            segs[-1][1] = max(segs[-1][1], x[1])
+            segs[-1][2].add(src)
+        else:
+            segs.append([x[0], x[1], {src}])
+    blocks = [tuple(b) for b in blocks]
+    added = []
+    for s, e, srcs in segs:
+        if not (REPEAT_AD_MIN_S <= e - s <= REPEAT_AD_MAX_S) or len(srcs) < REPEAT_AD_MIN_EPS:
+            continue
+        text = " ".join(w[2] for w in words if s - 2 <= w[0] <= e + 2)
+        if not _repeat_ad_cue(text):
+            continue
+        if _repeat_ad_house_plug(text, house_plugs):
+            log(f"  repeat-ad: skip house plug {s:.1f}-{e:.1f}s")
+            continue
+        hit = [i for i, b in enumerate(blocks) if s < b[1] + 2 and e > b[0] - 2]
+        if hit:
+            # Touches a block: grow it to cover the repeated ad copy.
+            for i in hit:
+                b = blocks[i]
+                ns, ne = min(b[0], s), max(b[1], e)
+                if (ns, ne) != (b[0], b[1]) and ne - ns <= MAX_AD_LEN:
+                    log(f"  repeat-ad: grow {b[0]:.1f}-{b[1]:.1f}s -> {ns:.1f}-{ne:.1f}s")
+                    blocks[i] = (round(ns, 2), round(ne, 2)) + tuple(b[2:])
+            continue
+        ns, ne, why, label = s, e, None, "repeat-ad"
+        if nw is not None:
+            cues = _has_opening_cue(words, nw, s - REPEAT_AD_CUE_BACK_S, s + REPEAT_AD_CUE_FWD_S) or []
+            if cues:
+                ns, why = min(s, float(min(t for t, _ in cues))), "opening cue"
+        if why is None and candidates:
+            ov = [c for c in candidates
+                  if min(e, c[1]) - max(s, c[0]) >= 5 and c[1] - c[0] <= REPEAT_AD_MAX_S]
+            if ov:
+                ns, ne = min([s] + [c[0] for c in ov]), max([e] + [c[1] for c in ov])
+                why = "text candidate"
+                named = [c[2] for c in ov if len(c) > 2 and c[2] and not _is_weak_label(c[2])]
+                if named:
+                    label = named[0]
+        if why is None:
+            log(f"  repeat-ad: drop {s:.1f}-{e:.1f}s (no second vote: opening cue / text candidate)")
+            continue
+        if ne - ns > MAX_AD_LEN or ne - ns < _repeat_ad_floor(ns, ne, duration):
+            log(f"  repeat-ad: drop {ns:.1f}-{ne:.1f}s (length floor/ceiling)")
+            continue
+        log(f"  repeat-ad: {ns:.1f}-{ne:.1f}s ({len(srcs)} library eps, {why})")
+        added.append((round(ns, 2), round(ne, 2), label))
+    return sorted(blocks + added)
 
 
 def _bumper_straddle_snap(blocks, runs, max_move=None):
@@ -7049,7 +7177,7 @@ def _bumper_straddle_snap(blocks, runs, max_move=None):
     for blk in blocks:
         s, e = blk[0], blk[1]
         ns, ne = s, e
-        for rs, re_, _c in runs:
+        for rs, re_, *_x in runs:
             L = re_ - rs
             if L <= 0:
                 continue
@@ -7083,8 +7211,10 @@ def _bumper_straddle_snap(blocks, runs, max_move=None):
     return out
 
 
-def _bumper_anchor_blocks(mp3_path, blocks):
-    if not blocks or not mp3_path or not os.path.exists(mp3_path):
+def _bumper_anchor_blocks(mp3_path, blocks, words=None, anchor=True, repeat_ads=False,
+                          candidates=None, nw=None, silences=None, sponsors=None,
+                          duration=None):
+    if not mp3_path or not os.path.exists(mp3_path):
         return blocks
     try:
         runs = _bumper_runs(mp3_path)
@@ -7092,7 +7222,36 @@ def _bumper_anchor_blocks(mp3_path, blocks):
         log(f"  bumper-anchor: unavailable ({exc!r})")
         return blocks
     log(f"  bumper-anchor: {len(runs)} repeat runs")
-    return _bumper_straddle_snap(blocks, runs)
+    if anchor:
+        blocks = _bumper_straddle_snap(blocks, runs)
+    if repeat_ads and words:
+        before = set((round(b[0], 2), round(b[1], 2)) for b in blocks)
+        blocks = _repeat_ad_blocks(words, runs, blocks, duration=duration,
+                                   candidates=candidates, nw=nw)
+        new = [b for b in blocks if (round(b[0], 2), round(b[1], 2)) not in before]
+        if new and nw is not None:
+            # Exp 22b: repeat-run edges are acoustic and coarse; put new /
+            # grown blocks on a sentence/pause, then on the nearest strong
+            # sound change (PR #7 snap with its pod guard).
+            keep = [b for b in blocks if (round(b[0], 2), round(b[1], 2)) in before]
+            fixed = _snap_block_edges(words, nw, silences or [], sorted(new), sponsors or [])
+            try:
+                curve = _soundchange_curve(_spec_per_second(_load_wav_f32(mp3_path)))
+            except Exception as exc:
+                log(f"  repeat-ad: sound-change unavailable ({exc!r})")
+                curve = None
+            if curve is not None:
+                fixed = _soundchange_snap_edges(sorted(fixed), mp3_path, curve=curve, words=words,
+                                                nw=nw, sponsors=sponsors, guard=True)
+            # Floor/ceiling re-check after the snaps: a block the snaps
+            # pushed out of [floor, MAX_AD_LEN] goes back to its
+            # pre-snap edges (Muse, PR #8).
+            fixed = sorted(fixed)
+            if len(fixed) == len(new):
+                fixed = [f if _repeat_ad_floor(f[0], f[1], duration) <= f[1] - f[0] <= MAX_AD_LEN
+                         else n for f, n in zip(fixed, sorted(new))]
+            blocks = sorted(keep + list(fixed))
+    return blocks
 
 
 def _music_per_second(mp3_path):
@@ -8536,6 +8695,7 @@ GENERIC_AD_TITLES = {
     "ad", "ads", "advertisement", "advertisements", "sponsor", "sponsors",
     "sponsored", "commercial", "commercials", "adbreak", "ad break",
     "promo", "promotion", "break",
+    "repeatad",  # Exp 22 'repeat-ad' artifact label (normalised, '-' dropped)
 }
 
 
