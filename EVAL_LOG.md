@@ -1954,6 +1954,172 @@ yamnet.tflite` or `$PAD_YAMNET_MODEL`. With the flag on but no model or
 runtime, the pipeline now logs once and the vote is a no-op.
 
 
+## Experiment 17 — sound-change (acoustic novelty) detector (2026-11-29, flag OFF)
+
+Question: can "this stretch sounds unlike the episode's main content"
+find ads whether they are music-backed or dry (Crime Junkie), and do
+sound changes mark ad edges (boundaries are priority #1)? Branch
+`grok/sound-change`, stacked on `grok/music-bed` (PR #6). Scripts and
+caches: `eval_work/novelty/` (not committed, like Exp 16).
+
+Features per second (one ffmpeg decode): YAMNet 1024-d embedding (the
+`layer28/reduce_mean` tensor of the same 4.1 MB TFLite model, same
+inference as Exp 16), YAMNet 521 class scores, and 82-d log-mel stats
+(40-band mean + std, loudness, flatness; numpy only). Per episode:
+standardize, PCA-24.
+
+### Raw signal: level novelty (within-episode AUC, ad s vs other s)
+
+| set | emb dom / knn | scores dom / knn | log-mel dom / knn | emb median-dist 15 s | existing `voice` (MFCC 10 s, approx.) |
+|---|---|---|---|---|---|
+| DAI (A+B, 35 slots) | 0.70 / 0.69 | 0.65 / 0.58 | 0.74 / 0.73 | 0.77 | 0.81 |
+| batch1 spliced | 0.79 / 0.78 | 0.47 / 0.47 | 0.59 / 0.64 | 0.84 | 0.80 |
+| batch2 spliced | 0.78 / 0.80 | 0.53 / 0.47 | 0.72 / 0.77 | 0.84 | 0.82 |
+
+dom = distance to nearest main-content k-means cluster; knn = rarity.
+Per DAI genre (emb dom / log-mel dom / voice): sports 0.93/0.94/0.91,
+true crime (Crime Junkie) 0.93/0.95/0.94 (novelty works where the
+music-bed vote was inverted), health 0.85/0.88/0.84, comedy
+0.80/0.78/0.70, news 0.66/0.82/0.76, interviews 0.62/0.68/0.94,
+business 0.56/0.51/0.79, history (Throughline) 0.43/0.53/0.69.
+Spliced V4V hosts: doerfelverse (music show) 0.44-0.55. Level novelty
+is about as informative as the existing `voice` vote — little new.
+
+### Raw signal: change-points vs ad edges
+
+cp(t) = distance between the mean of the 4 s before and after t; peaks
+= top 30 local maxima per hour (chance of a peak within 2 s / 5 s of a
+random point: 4% / 9%). Episode-edge ads excluded.
+
+| set | feature | start ≤2 s / ≤5 s | end ≤2 s / ≤5 s |
+|---|---|---|---|
+| DAI (49 edges) | log-mel | **62% / 76%** | **60% / 85%** |
+| DAI | YAMNet emb | 7% / 31% | 15% / 25% |
+| DAI | YAMNet scores | 45% / 52% | 35% / 35% |
+| batch1 (133) | log-mel / emb | 13% / 13%, 31% / 37% | 22% / 26%, 49% / 55% |
+| batch2 (176) | log-mel / emb | 23% / 27%, 42% / 46% | 26% / 32%, 29% / 40% |
+
+On real DAI audio the splice is an abrupt spectral change that the
+cheap log-mel statistics find (Up First, Throughline, Crime Junkie,
+Today Explained starts 75-100% within 2 s); YAMNet's 1 s embedding is
+too smooth for edges. Spliced batches use crossfades and are weaker.
+
+### Variants (gates; base = PR #6 flag off = PR #5)
+
+- **Novelty vote** (emb median-distance, runs above the episode p85
+  aligned with a text candidate edge, clipped to it, per-episode lift
+  >= 0.20; music-bed v3 design): DAI 77.3 -> 75.6 (news 75 -> 66.7),
+  V4V 1.71% -> 1.86%, 1.11 -> 1.22/h, batch1 44.6 -> 44.3. Rejected
+  and removed.
+- sc-v1 snap, symmetric ±10 s: edges better everywhere, but V4V
+  1.71% -> 1.74% (FP ends grown 3-7.5 s on moefactz, p4v). Replaced.
+- **sc-v3 snap (kept, `PAD_SOUNDCHANGE_SNAP=1`, default off)**: after
+  the pause snap, each final block edge moves to the nearest log-mel
+  change-point peak in the episode's top 5%, searching 10 s inward and
+  5 s outward; no move across a neighbour or below half the block.
+
+| gate | PR #6 base | sc-v3 | verdict |
+|---|---|---|---|
+| batch1 notes F1 | 44.6 (27/23/44) +4.65 | 44.6 (27/23/44) +4.17 | pass |
+| BLAB48 F1 | 39.2 | 39.2 | pass (no audio → no-op) |
+| V4V clean FP | 1.71%, 1.11/h | 1.71%, 1.11/h | pass |
+| snap diagnostic | 5.44/8.78/4.86 | 5.44/8.78/4.86 | pass (no audio → no-op) |
+| DAI F1/R/start | 77.3/100/−10.30 | 77.3/100/**−9.43**, all genres same | pass |
+| batch2 notes F1 | 40.3 | 40.3 (start +7.08 → +8.08, mean abs 14.83 → 13.76) | neutral |
+| batch2 brands F1 / start | 50.8 / +4.65 | 50.8 / +4.94 (mean abs 10.82 → 9.63) | neutral (signed +0.29 s, abs −1.2 s) |
+
+Edge accuracy (all matched edges, ≤2 s / ≤5 s): DAI 35/68% → 44/71%
+(end bias −2.08 → −1.67 s), batch1 26/43% → 28/44%, batch2 notes
+27/54% → 31/60%, batch2 brands 23/47% → 29/52%. F1 is unchanged by
+design (it only moves edges, never creates or drops blocks).
+
+CPU: log-mel stats 1.2-1.4 CPU-s per audio hour, change curve 0.02 s,
+no model (0 MB); shares the ffmpeg 16 kHz decode (3.5-6.6 CPU-s/h,
+Exp 16). YAMNet + embedding read 3.1 CPU-s/h (only for the rejected
+vote). Phone estimate: well under 1 minute per audio hour.
+
+Verdict: change-points are the first audio cue that helps the #1 goal
+on real ads. Kept behind a flag pending Muse's hand-marked episodes
+and more DAI shows; the large DAI start errors (−10 s) come from text
+over-extension (blocks starting 20-80 s early), which a ±10 s snap
+cannot fix — next step is using strong change-points to trim those.
+
+### Experiment 17b — sound-change start trim (flag `PAD_SOUNDCHANGE_TRIM=1`, default off)
+
+Goal: remove the remaining DAI start bias (−9.43 s with the snap) by
+trimming text-based starts that run 20–80 s early to a strong interior
+change-point. Offline sim (`eval_work/novelty/trim_sim.py`, base =
+sc-v3 predictions, cached words) first.
+
+**Finding: most of the DAI "early start" is not over-extension.** The
+prefixes before the DAI slot are real ads that both downloads got the
+same fill for (Dell, Google Workspace, Tremfya, Today Explained's
+missed-calls spot), so DAI-diff GT cannot see them. Trimming
+without a text check "improves" the DAI start bias to −5.6 s (N=90 s, p98),
+but would cut those real ads; trimming ends as well dropped DAI F1 to 68.2.
+
+Kept rule: start only; the strongest change-point peak in the episode's
+top 2% within 8–90 s of the start; keep ≥ max(15 s, half the block);
+**skip if the trimmed-off part has any ad-text evidence** (URL,
+sponsor variant, strong promo phrase, opening cue). Ends: no gain
+(mirrored rule moved the DAI end bias −1.67 → −2.55 s), so not trimmed.
+
+| gate (snap on in both) | sc-v3 (PR #7) | sc-t1 (+ trim) |
+|---|---|---|
+| batch1 notes F1 / start / abs | 44.6 / +4.17 / 22.96 | 44.6 / +5.17 / **21.96** |
+| BLAB48 | 39.2 | 39.2 (no audio) |
+| V4V clean FP | 1.71%, 1.11/h | 1.71%, 1.11/h |
+| snap diag | 5.44/8.78/4.86 | same (no audio) |
+| DAI F1 / R / start / abs | 77.3 / 100 / −9.43 / 13.75 | 77.3 / 100 / **−8.84 / 13.16**, genres same |
+| batch2 notes F1 | 40.3 | 40.3 (no change) |
+| batch2 brands F1 / start | 50.8 / +4.94 | 50.8 / +4.94 (no change) |
+
+Edges ≤2 s / ≤5 s: DAI 44/71% (same), batch1 28/44% → 30/46%.
+Trims: DAI Today Explained 1591→1601 (a 10 s word-less bumper before a
+baked ad), Daily Show FP 643→654 (show talk); batch1 value4value
+505→531 (GT 533), noagenda 3184→3211 (GT 3211). Trimming can only
+shrink blocks, so it cannot add false-positive time. Small but clean
+gain; kept behind its own flag. Extra cost ≈ 0 (reuses the snap's
+curve).
+
+## Experiment 18: DAI supplemental GT (same-fill / baked-in ads)
+
+The DAI-diff GT cannot see ads that got the same fill in both downloads or are
+baked in. I hand-reviewed all 10 scored A-side transcripts and added
+`gt_supplemental.json`: **29 high-confidence ad spans** in 6 episodes and
+**4 borderline spans**. The borderline ones are funder credits and network or
+podcast self-promo, and are not scored by default. Edges come from word timestamps,
+snapped to a log-mel change-point peak within 3 s where one exists. Spec:
+`eval/DAI_SUPPLEMENTAL_GT.md`. Scorer: `eval/dai_gt_modes.py` and
+`run_dai_eval.py --gt-mode`. The union merges spans with gaps ≤ 6 s into pods.
+`gt.json` is untouched.
+
+| label | GT mode | cov P / R / F1 (TP/FP/FN) | start signed / abs | end signed / abs | ≤2s / ≤5s |
+|---|---|---|---|---|---|
+| PR #5 = PR #6 off (fix2-densest) | diff | 63.0 / 100.0 / 77.3 (17/10/0) | -10.30 / 14.26 | -2.08 / 5.28 | 35% / 68% |
+| | diff+supp | 85.2 / 79.3 / **82.1** (23/4/6) | **-1.85** / 12.33 | -2.83 / 2.99 | 43% / 70% |
+| PR #6 on (mb-v3) | diff | identical to fix2-densest | | | |
+| | diff+supp | identical to fix2-densest | | | |
+| PR #7 snap (sc-v3) | diff | 63.0 / 100.0 / 77.3 (17/10/0) | -9.43 / 13.75 | -1.67 / 4.84 | 44% / 71% |
+| | diff+supp | 81.5 / 75.9 / 78.6 (22/5/7) | -1.85 / 12.44 | -2.46 / 2.47 | 50% / 73% |
+| PR #7 snap+trim (sc-t1) | diff | 63.0 / 100.0 / 77.3 (17/10/0) | -8.84 / 13.16 | -1.67 / 4.84 | 44% / 71% |
+| | diff+supp | 81.5 / 75.9 / 78.6 (22/5/7) | **-0.90** / 11.48 | -2.46 / 2.47 | 55% / 77% |
+
+Takeaways:
+- The -10 s "early start" bias was mostly a GT artifact. With the supplemental ads,
+  signed start bias is about -1 to -2 s. Six of the ten diff-mode FPs are real ads.
+- The remaining misses are real. Under diff+supp, all labels miss Radiolab's
+  891-1064 pod (only Odoo, 966-996, is found, which counts as FP+FN), Athletic's
+  0-120 pre-roll pod (split into 0-49 and 53-90) and its 1368-1482 Gusto+Verizon
+  pod, Daily Show's Carvana pre-roll (0-32) and McDonald's spot (1913-1931), and
+  Science Vs' Chase+Zepbound pod (134-259). The only genuine content FP is
+  Athletic 1291-1311.
+- The snap costs one TP under diff+supp. At Radiolab 1509-1547 (Earthjustice
+  followed by McDonald's) it moved the block start 1527 → 1533, onto the boundary
+  *between* two ads in the pod. That is the known failure mode of change-point
+  snapping inside pods. The edge gains remain: |end| 2.99 → 2.47, within-2 s
+  43 → 55% (snap+trim).
+
 ## Experiment 19 — repeat-anchor edges from show bumpers and repeated ads (2026-11-29, flag OFF)
 
 Question (from Exp 16): show break music plays across DAI slot edges,
@@ -2127,44 +2293,502 @@ same diff artifact as on DAI (earlier same-fill copy in the break).
 The SponsorBlock 25-episode set is not in the repo (TESTS.md: local
 working files) and is not on the box, so it was not run; Exp 19 also
 needs a sibling library per show, which that set does not have.
+## Experiment 20: sound-change pod guard and pod promotion/merge (both flagged, default off)
 
-## Experiment 18: DAI supplemental GT (same-fill / baked-in ads)
+Labels: sc-t1 = PR #7 snap + trim (baseline); sc-pg = + `PAD_SOUNDCHANGE_PODGUARD=1`;
+sc-pod = sc-pg + `PAD_POD_MERGE=1`.
 
-The DAI-diff GT cannot see ads that got the same fill in both downloads or are
-baked in. I hand-reviewed all 10 scored A-side transcripts and added
-`gt_supplemental.json`: **29 high-confidence ad spans** in 6 episodes and
-**4 borderline spans**. The borderline ones are funder credits and network or
-podcast self-promo, and are not scored by default. Edges come from word timestamps,
-snapped to a log-mel change-point peak within 3 s where one exists. Spec:
-`eval/DAI_SUPPLEMENTAL_GT.md`. Scorer: `eval/dai_gt_modes.py` and
-`run_dai_eval.py --gt-mode`. The union merges spans with gaps ≤ 6 s into pods.
-`gt.json` is untouched.
+**Pod guard (`PAD_SOUNDCHANGE_PODGUARD`).** The sound-change snap may not move an
+edge *inward* to a change point when the stretch it would cut off contains
+ad-text evidence (`_adish_in_window` or `_window_has_strong_commercial`).
+Outward moves and inward moves over plain show talk are unchanged.
 
-| label | GT mode | cov P / R / F1 (TP/FP/FN) | start signed / abs | end signed / abs | ≤2s / ≤5s |
-|---|---|---|---|---|---|
-| PR #5 = PR #6 off (fix2-densest) | diff | 63.0 / 100.0 / 77.3 (17/10/0) | -10.30 / 14.26 | -2.08 / 5.28 | 35% / 68% |
-| | diff+supp | 85.2 / 79.3 / **82.1** (23/4/6) | **-1.85** / 12.33 | -2.83 / 2.99 | 43% / 70% |
-| PR #6 on (mb-v3) | diff | identical to fix2-densest | | | |
-| | diff+supp | identical to fix2-densest | | | |
-| PR #7 snap (sc-v3) | diff | 63.0 / 100.0 / 77.3 (17/10/0) | -9.43 / 13.75 | -1.67 / 4.84 | 44% / 71% |
-| | diff+supp | 81.5 / 75.9 / 78.6 (22/5/7) | -1.85 / 12.44 | -2.46 / 2.47 | 50% / 73% |
-| PR #7 snap+trim (sc-t1) | diff | 63.0 / 100.0 / 77.3 (17/10/0) | -8.84 / 13.16 | -1.67 / 4.84 | 44% / 71% |
-| | diff+supp | 81.5 / 75.9 / 78.6 (22/5/7) | **-0.90** / 11.48 | -2.46 / 2.47 | 55% / 77% |
+**Pod promote and merge (`PAD_POD_MERGE`).** This uses no sponsor names, only
+adjacency plus the existing ad-text helpers.
+- It promotes a single-vote URL suspect when it sits within 45 s of an accepted
+  block, or of a URL suspect for a different brand, and the gap between them is
+  ≤ 6 s or reads as an ad.
+- A promoted block then merges with its neighbour across such a gap.
+- Two accepted blocks merge only across a gap of ≤ 6 s, so `_split_glued_midrolls`
+  decisions that left larger gaps stand.
+
+### Why the supplemental breaks were missed (diagnosis logs)
+
+| break | what fired | text cues present | cause |
+|---|---|---|---|
+| Radiolab 891-1064 | only Odoo 966-996 (cta+url); BetterHelp was a *single-vote URL suspect* 915-965 | "sponsored by", "WNYC Studios is supported by" ×3, URLs | single URL vote is not cut; Wise and Planet Visionaries are underwriting with no URL |
+| Athletic 0-120 | Dell/Apollo cta+edge+url 0-90, then `_split_glued_midrolls` split it into 0-48 + 52-90 | Apollo URL repeated at 113-117 | split inside a pod; end refined to 90 although the ad runs to 119 |
+| Athletic 1368-1482 | Gusto single-vote URL suspect 1397-1451; Verizon nothing | host-read Gusto with URL ×3; Verizon produced spot, legal tail, no URL | single URL vote; no URL in the Verizon spot |
+| Daily Show 0-32 Carvana | nothing | "You're listening to a quick ad", "fees may apply" | no URL or brand cluster; no detector for explicit ad announcements |
+| Daily Show 1913-1931 McDonald's | nothing | 15 s produced spot, brand ×2, no URL | below every text detector's evidence floor |
+| Science Vs 134-259 | Chase 115-169 and Lilly 214-268, both single-vote URL suspects | "brought to you by Chase", Rx safety text | single URL votes, never combined |
+
+### Gates
+
+| gate | sc-t1 | sc-pg | sc-pod |
+|---|---|---|---|
+| batch1 notes F1 (≥44.6) | 44.6 | 44.6 | **44.3** (one extra FP) |
+| BLAB48 F1 (39.2) | 39.2 | 39.2 | 39.6 |
+| V4V clean FP | 1.71% / 1.11 per h | 1.71% / 1.11 per h | 1.72% / 1.06 per h |
+| snap diag | 5.44/8.78/4.86 | same | same |
+| batch2 notes F1 / signed start | 40.3 / +8.08 | 40.3 / +7.27 | 40.3 / +7.27 |
+| batch2 brands F1 / signed start | 50.8 / +4.94 | 50.8 / +3.98 | 50.8 / +3.98 |
+| DAI diff F1 / signed start / ≤2 s | 77.3 / -8.84 / 44% | 77.3 / -9.31 / 41% | 77.3 / -14.42 / 38% |
+| **DAI diff+supp** P/R/F1 (TP/FP/FN) | 81.5/75.9/78.6 (22/5/7) | 85.2/79.3/**82.1** (23/4/6) | 92.6/86.2/**89.3** (25/2/4) |
+| DAI diff+supp start signed/abs, end abs | -0.90 / 11.48, 2.47 | -0.72 / 11.47, 2.55 | -4.91 / 14.55, 7.54 |
+| DAI diff+supp ≤2 s / ≤5 s | 55% / 77% | 50% / 76% | 46% / 68% |
+
+DAI F1 per genre:
+
+| mode | label | business | comedy | health | history | interviews | news | sports | true crime |
+|---|---|---|---|---|---|---|---|---|---|
+| diff | sc-t1 | 85.7 | 50.0 | 100 | 100 | 50.0 | 75.0 | 57.1 | 100 |
+| diff | sc-pg | 85.7 | 50.0 | 100 | 100 | 50.0 | 75.0 | 57.1 | 100 |
+| diff | sc-pod | 85.7 | 50.0 | **80.0** | 100 | 50.0 | 75.0 | 66.7 | 100 |
+| diff+supp | sc-t1 | 100 | 75.0 | 80.0 | 100 | 33.3 | 100 | 44.4 | 100 |
+| diff+supp | sc-pg | 100 | 75.0 | 80.0 | 100 | **66.7** | 100 | 44.4 | 100 |
+| diff+supp | sc-pod | 100 | 75.0 | **100** | 100 | 66.7 | 100 | **75.0** | 100 |
 
 Takeaways:
-- The -10 s "early start" bias was mostly a GT artifact. With the supplemental ads,
-  signed start bias is about -1 to -2 s. Six of the ten diff-mode FPs are real ads.
-- The remaining misses are real. Under diff+supp, all labels miss Radiolab's
-  891-1064 pod (only Odoo, 966-996, is found, which counts as FP+FN), Athletic's
-  0-120 pre-roll pod (split into 0-49 and 53-90) and its 1368-1482 Gusto+Verizon
-  pod, Daily Show's Carvana pre-roll (0-32) and McDonald's spot (1913-1931), and
-  Science Vs' Chase+Zepbound pod (134-259). The only genuine content FP is
-  Athletic 1291-1311.
-- The snap costs one TP under diff+supp. At Radiolab 1509-1547 (Earthjustice
-  followed by McDonald's) it moved the block start 1527 → 1533, onto the boundary
-  *between* two ads in the pod. That is the known failure mode of change-point
-  snapping inside pods. The edge gains remain: |end| 2.99 → 2.47, within-2 s
-  43 → 55% (snap+trim).
+- **The pod guard passes every gate.** Under diff+supp it recovers the Radiolab
+  Earthjustice→McDonald's TP (F1 78.6 → 82.1). It improves two starts (Today
+  Explained 86 → 79, Athletic 1922 → 1918) and moves batch2 signed start toward 0
+  (brands +4.94 → +3.98). It costs one start (-1 → -5 s), and within-2 s edges
+  drop 55 → 50% because some useful inward snaps are now blocked. I recommend it
+  as part of PR #7's snap.
+- **Pod merge raises recall** (diff+supp F1 89.3: Science Vs, Athletic pre-roll
+  and Radiolab-adjacent pods found) **but fails the gates**: batch1 44.6 → 44.3,
+  the diff-mode health genre drop (that drop is Science Vs' real Chase+Zepbound
+  pod, which diff GT can't see), and edge regressions. Crime Junkie's 1110 slot
+  gets pulled to start at 1026 (-84 s), Athletic US Bank absorbs Gusto (end +91 s),
+  and promoted URL-suspect spans are loose (Science Vs -19/+9 s). It stays off. It
+  needs tighter edges on promoted suspects (an opening cue for the start, the
+  last URL or legal tail for the end) before it can ship, because edges are
+  priority #1.
+- Still not addressed: ads with no URL (Carvana, McDonald's, Verizon, underwriting
+  without a URL). Candidates: an explicit-announcement cue ("you're listening to
+  an ad"), legal-tail anchors ("fees/terms may apply"), and underwriting-chain
+  extension.
+
+### Experiment 20b: `PAD_POD_MERGE_STRICT=1` (sc-pod2 = sc-pod + strict)
+
+- Promotion now needs sponsorship language (a strong commercial cue or an opening
+  cue in the suspect or the 30 s before it). A suspect without it may still chain
+  onto an already promoted suspect.
+- The promoted start moves to the opening cue.
+- This stops Throughline's own contact URL ("throughline at npr.org") from
+  dragging its end-credits slot 84 s early.
+
+| gate | sc-t1 | sc-pg | sc-pod2 |
+|---|---|---|---|
+| batch1 notes | 44.6 | 44.6 | 44.6 |
+| BLAB48 F1 / signed start / abs start | 39.2 / -2.44 / 15.59 | 39.2 / -2.44 / 15.59 | 39.6 / **-5.68 / 18.83** |
+| V4V | 1.71% / 1.11 per h | 1.71% / 1.11 per h | 1.72% / 1.06 per h |
+| snap diag | 5.44/8.78/4.86 | same | same |
+| batch2 notes / brands F1 | 40.3 / 50.8 | 40.3 / 50.8 | 40.3 / 50.8 (signed start +7.27 / +3.98) |
+| DAI diff F1 / start / ≤2 s | 77.3 / -8.84 / 44% | 77.3 / -9.31 / 41% | 77.3 / -9.31 / 38% |
+| **DAI diff+supp** P/R/F1 (TP/FP/FN) | 81.5/75.9/78.6 (22/5/7) | 85.2/79.3/82.1 (23/4/6) | 96.3/89.7/**92.9** (26/1/3) |
+| DAI diff+supp start signed/abs, end signed/abs | -0.90/11.48, -2.46/2.47 | -0.72/11.47, -2.19/2.55 | -0.72/**10.23**, -5.36/**6.35** |
+
+Per-genre DAI F1 for sc-pod2:
+- diff+supp: business 100, comedy 75, health 100, history 100, interviews 100,
+  news 100, sports 75, true crime 100. No genre drops; health, interviews and
+  sports go up.
+- diff: health 100 → 80. The extra "FP" is Science Vs' real Chase+Zepbound pod
+  (133-268), which diff GT can't see. Sports goes 57 → 67.
+
+The new DAI TPs are Radiolab 890-996 (GT pod 891-1064), Science Vs 133-268 (GT
+134-259) and the Athletic pre-roll 0-90 (GT 0-120). The rise in diff+supp |end|
+comes from these newly matched breaks: Athletic's end is 30 s short and Science
+Vs' end is 9 s long. Ends that were already matched did not get worse.
+
+**The open concern is BLAB start edges** (-2.44 → -5.68 s signed, |start| +3.2 s,
+at the same F1). They come from merging blocks across short gaps (sc-pod shows
+the same). This is why sc-pod2 stays off pending review. Next: limit the
+accepted+accepted tight merge, or skip it when the gap holds a topic shift, and
+re-check BLAB edges.
+
+### Experiment 20c: strict pod merge guard + promoted end tighten (sc-pod3), floor re-check
+
+- Under `PAD_POD_MERGE_STRICT=1`, two already accepted blocks merge only if they touch (gap ≤ 1 s) or the gap
+  holds sponsorship language. This fixes the BLAB start regression from 20b (one FP, u7ecuuwssic 5276-5397,
+  had been tight-merged into the 5402-5618 break).
+- A promoted break's end is tightened to its last URL, disclaimer or CTA + 0.5 s.
+- Floor re-check (Muse review point 3): after snap or trim, a block that would end up below
+  `HEATMAP_MIN_AD_LEN` (30 s) and smaller than before goes back to its pre-snap edges. The trim skips any
+  candidate cut that would leave less than 30 s. Covered by tests; 104 pass.
+
+| gate | sc-pg | sc-pod2 | **sc-pod3** |
+|---|---|---|---|
+| batch1 notes F1 | 44.6 | 44.6 | 44.6 |
+| BLAB48 F1 / signed start / abs | 39.2 / -2.44 / 15.59 | 39.6 / -5.68 / 18.83 | **39.4 / -2.44 / 15.59** |
+| V4V | 1.71% / 1.11 per h | 1.72% / 1.06 per h | 1.71% / 1.11 per h |
+| snap diag | 5.44/8.78/4.86 | same | same |
+| batch2 notes / brands | 40.3 / 50.8 | same | same (signed start +7.27 / +3.98) |
+| DAI diff F1 / start | 77.3 / -9.31 | 77.3 / -9.31 | 77.3 / -9.31 |
+| DAI diff+supp F1 (TP/FP/FN) | 82.1 (23/4/6) | 92.9 (26/1/3) | **92.9 (26/1/3)** |
+| DAI diff+supp start s/abs, end s/abs, ≤1 s / ≤2 s | -0.72/11.47, -2.19/2.55 | -0.72/10.23, -5.36/6.35 | -0.72/10.23, -5.66/6.06, 38.5% / 51.9% |
+
+Per-genre DAI diff+supp F1: business 100, comedy 75, health 100, history 100, interviews 100, news 100,
+sports 75, true crime 100. No genre drops.
+
+## Experiment 21: owner-truth A/B for PR #7 (Muse review), 2026-11-29
+
+**Verdict: the sound-change edge movers (`PAD_SOUNDCHANGE_SNAP`, `_TRIM`, `_PODGUARD`) fail the TESTS.md A/B
+rule on owner truth.** On owner host-read edges they reproduce entry 19.
+
+**Data.**
+- The original owner-marked audio is not on the box. I downloaded Unsubscribe 286/287 from today's feed
+  (two downloads each). Their dynamic fills differ from the owner copy: Dick's/Priceline on 286, PayPal on 287.
+  - These copies share the clock of the historical A/B mp3s in `musicbed-repo-eval` (same slot positions,
+    within the aligner's ~3 s).
+- The owner marks (`owner_gt/parsed`, owner clock) were moved onto our clock by aligning the words of Muse's
+  transcript of the owner-marked copy with ours. Each edge uses the median offset of the 8 nearest matched
+  words; 55-194 matched words per edge (`eval/owner_ab/owner_mapped.json`).
+  - Offsets are piecewise constant, as expected: 286 runs -37.6 → -39.2 → -9.1 s; 287 runs -27.9 → -58.1 → -28.2 s.
+- Truth set: 17 owner ads.
+  - 10 host-read ads, at their mapped edges.
+  - 7 owner dynamic slots, with edges from our word gaps (our fills sit in the owner's slots).
+- The 5 blocks outside owner ads are the same in every config. All 5 are real ads present only in today's copy
+  (286 Priceline ~4845, 286 post-roll, 287 slots 3975/5276, 287 Estée Lauder end-roll), so they are not real FPs.
+
+**Repo-standard results.** Coverage ≥ 50%; edge stats are over both edges of matched ads.
+
+| config | recall | median | ≤1 s | ≤2 s | p90 | signed start / end |
+|---|---|---|---|---|---|---|
+| off | 16/17 | 3.59 | 28.1% | 43.8% | 20.0 | -4.63 / +4.92 |
+| snap | 16/17 | 4.43 | **18.8%** | 37.5% | 20.0 | -4.70 / +5.38 |
+| snap+trim | identical to snap (the trim never fired on 286/287) | | | | | |
+| snap+trim+podguard | 16/17 | 4.43 | 28.1% | 40.6% | 20.0 | -5.24 / +5.55 |
+| + pod merge strict (sc-pod3) | identical to podguard | | | | | |
+| pod merge strict only (no sound-change) | identical to off | | | | | |
+
+Split by ad type:
+- Host-read (10 ads): off has median 3.59 and 20% within 1 s. Snap: 4.43, 10%. Podguard: 4.43, 15%.
+- Dynamic (7 ads): off has median 6.39 and 41.7% within 1 s. Snap: 7.52, 33.3%. Podguard: 6.02, 50%.
+  The podguard gain is one edge out of 12.
+
+What the snap did, edge by edge:
+- Moved 8 owner edges and made 7 of them worse:
+  - Ridge start +0.3 → -4.6
+  - Manscaped start -6.9 → -11.8
+  - SuperPower end +3.3 → +8.2
+  - Perfect Jean end +11.1 → +14.1
+  - Poncho start -0.5 → +1.1
+  - 287 pre-roll start 0 → +4.0
+  - PayPal end -0.1 → -0.6
+- Made 1 better: NOBL start -25.6 → -22.7.
+
+On the 12 historical diff slots (aligner edges; `mb_slots_table.md`): off has median 6.53, 9.1% within 1 s and
+18.2% within 2 s. Snap has 6.99, 4.5% and 13.6%. Podguard has 6.99, 9.1% and 13.6%.
+
+**Change-point hit rate (entry-19 reconciliation).** Within 1 s of a true edge, with chance computed from the
+peak rate:
+
+| edges | ours (PCA log-mel, ±4 s) | entry-19-style (centroid/flatness/RMS step) |
+|---|---|---|
+| owner host-read, 20 edges | **0/20** (chance 8%) | 0/20 (chance 12%) |
+| owner dynamic slots with today's fills, 13 edges | 7/13 = 54% (chance 8%) | 6/13 = 46% |
+| – 287 PayPal fills | 5/5 | |
+| – 286 Priceline mid-rolls | 0/6 (no peak within 30 s) | |
+| DAI set, 24 diff-slot edges | 14/24 = 58% (chance 7%) | 5/24 = 21% (chance 10%) |
+| DAI supplemental baked/same-fill word edges | 23/54 = 43% (chance 6%) | |
+
+Why the DAI numbers and entry 19 differ:
+1. **The step depends on the creative, not on the feature.** The same entry-19-style features find a step at
+   46% of the slot edges in today's copies (PayPal fills), versus 1/14 on the owner copy's fills (Progressive /
+   Got Junk / Ozempic / Leaf Filter). Priceline mid-rolls step 0/6 with our features too. Some ad creatives are
+   loudness- and EQ-matched to the show and some are not, and the DAI set happens to contain many that are not.
+2. **Host-read baked ads have no splice.** Both feature sets hit 0/20 there, below chance. The snap can only
+   pull those edges onto an unrelated change, which is what the owner A/B shows.
+3. Tolerance: PR #7 reported within 2 s/5 s. At the repo's 1 s figure, the DAI edge gain is real (58% vs 7%
+   chance). On owner host-read edges it is zero.
+4. batch1/batch2 are synthetic splices, so steps exist there by construction and are not evidence. BLAB has no
+   audio.
+5. Caveat: on u287 the aligner's slot edges sit 2.5-3 s outside the word gaps, so DAI-diff GT edges may carry
+   about ±3 s of error on some feeds.
+
+**Recommendation.**
+- Drop `PAD_SOUNDCHANGE_SNAP`, `PAD_SOUNDCHANGE_TRIM` and `PAD_SOUNDCHANGE_PODGUARD` (repo rule: losers'
+  code is removed).
+- A "DAI-only" scope is not implementable on a single download. Nothing at detection time tells a DAI splice
+  from a host-read edge, and where the two-download diff exists, its slot edges are already used directly.
+- Keep the Exp 18 supplemental DAI GT (eval only).
+- Pod merge strict is text-only and independent of the sound-change curve. Without sound-change it gives:
+  - Owner truth: unchanged (it never fires on 286/287).
+  - DAI diff+supp: F1 82.1 → 87.7 (25/3/4), median edge 2.63 → 2.41, within 2 s 43.5 → 46.0%, within 1 s
+    28.3 → 26.0%. The newly matched breaks have loose edges.
+  - DAI diff: 77.3 → 75.6. The extra "FP" is Science Vs' real Chase+Zepbound pod.
+  - Gates: see the follow-up.
+  - Under the strict A/B rule, the 1 s drop on DAI diff+supp is a fail, unless the newly matched ads are
+    excluded from the edge comparison.
+
+**Not run.**
+- The SponsorBlock 25-episode set: only labels are available (`sponsorblock_25ep_107labels.json`). The audio and
+  transcripts are not on the box or on Drive.
+- Security Now 1101: only 6 detector-regression intervals. It is not owner truth and was not used.
+
+Scripts and outputs: `eval/owner_ab/`.
+
+### Experiment 21b — refresh of the sound-change flags on main 7362fb9 (2026-12-04)
+
+Re-measurement of PR #13 after merging main (#5, #10, #11, #12, #15) into the branch.
+Baseline = current main (`p13_main`); `p13_off` = this branch with every flag unset.
+
+**Flag-off identity.** `run_sb.py` (sponsors from description + Patreon, silences 0.8 s, ID3 chapters) on
+all 24 cached SponsorBlock transcripts in `/workspace/sb25/ep`, main vs branch with no `PAD_*` flags:
+block JSON byte-identical on 24/24 episodes and the detector logs identical (timestamps stripped).
+No Whisper run. Unit tests: 122 pass (main alone: 113).
+
+**SponsorBlock-25** (24 episodes, 102 labels; labels unshifted on today's audio). Within-1 s is on the
+0.1 s-rounded per-edge errors used by `sb_score.py`.
+
+| config (flags on) | found / 102 | FP | median | ≤1 s | ≤2 s | p90 | A/B rule |
+|---|---|---|---|---|---|---|---|
+| main = branch, flags off | 74 | 28 | 6.7 | 24.3% | 33.8% | 44.1 | – |
+| `SOUNDCHANGE_SNAP` | 72 | 30 | 6.6 | 13.9% | 30.6% | 43.8 | FAIL (≤1 s −10.4 pt) |
+| + `SOUNDCHANGE_TRIM` | 72 | 30 | 6.6 | 13.9% | 30.6% | 43.8 | FAIL (identical to snap on this set) |
+| + `SOUNDCHANGE_PODGUARD` | 74 | 28 | 6.7 | 12.8% | 28.4% | 43.8 | FAIL (median not better, ≤1 s −11.5 pt) |
+| + `POD_MERGE` | 75 | 31 | 6.1 | 14.0% | 29.3% | 43.8 | FAIL (≤1 s −10.3 pt, FP +11%) |
+| + `POD_MERGE_STRICT` | 74 | 32 | 6.3 | 13.5% | 29.1% | 43.6 | FAIL (≤1 s −10.8 pt, FP +14%) |
+
+Stable-5 (SN1096, SN1097, Lex 499, 99pi, Acquired; 23 labels, 17 found by every config):
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 |
+|---|---|---|---|---|---|---|
+| flags off | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| snap / snap+trim | 17 | 6 | 5.2 | 11.8% | 26.5% | 32.6 |
+| + podguard | 17 | 6 | 4.9 | 11.8% | 26.5% | 32.6 |
+| + pod merge | 17 | 7 | 4.9 | 11.8% | 26.5% | 35.5 |
+| + pod merge strict | 17 | 6 | 4.9 | 11.8% | 26.5% | 32.6 |
+
+On the stable-5 the rule passes for snap/trim/podguard (median equal or better, ≤1 s holds, no recall or FP
+change) and ≤2 s improves by 6 pt. Pod merge raises p90 and FP by one block, and strict removes the FP again.
+
+Labels found by both flags-on and flags-off (72–74 of them; rounded errors): ≤1 s falls from 25.7% to
+13.5–14.6%, so the all-24 drop is not dilution by newly found labels. It is real.
+
+**Owner truth, Unsubscribe 286/287 (17 ads, same marks as Exp 21):**
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 | signed start / end | A/B rule |
+|---|---|---|---|---|---|---|---|---|
+| main = branch, flags off | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.7 | −4.93 / +5.34 | – |
+| snap, snap+trim | 15/17 | 5 | 4.43 | 20.0% | 36.7% | 20.5 | −5.02 / +5.60 | FAIL |
+| + podguard, + pod merge, + strict | 15/17 | 5 | 4.43 | 26.7% | 40.0% | 20.6 | −5.59 / +5.60 | FAIL |
+
+Host-read 10 only: median 3.0 → 4.07, ≤1 s 25% → 15% (snap) or 20% (podguard and up). Dynamic 7 only:
+median unchanged at 11.17, ≤1 s 40% → 30% (snap) or 40% (podguard and up).
+
+**Verdict.** No flag combination passes the A/B rule on SB all-24 or on owner truth. The stable-5 and ≤2 s
+gains are real but the ≤1 s loss is what the project optimises for. Likely cause: the change-point curve is
+built from per-second statistics, so a snapped edge can only land on a whole-second grid and often
+lands 1–2 s from the word-level edge the baseline already found. A sub-second hop (e.g. 0.25 s) would be the
+first thing to try; the flags stay off until that is measured. The branch is safe to merge as dormant code
+because flag-off output is byte-identical to main.
+
+### Experiment 21c — sub-second change-point grid (`PAD_SOUNDCHANGE_HOP`, 2026-12-05)
+
+Question: Exp 21b blamed the 1 s feature grid for the ≤1 s collapse (snapped
+edges can only land on a whole second). This entry puts the curve on a
+sub-second grid behind `PAD_SOUNDCHANGE_HOP` (default unset = 1.0 s, the
+original behaviour). Accepted hops are 1/K for K in {1, 2, 4, 5, 10}
+(a feature block is a whole number of 10 ms frames). 0.25 s and 0.5 s
+were measured. Baseline is current main (`7362fb9` = `h_off`).
+
+**Flag-off identity.** `run_sb.py` on all 24 cached SponsorBlock
+transcripts: `h_off` (this branch, no `PAD_*`) is byte-identical to
+`p13_main` on 24/24 JSON files. `h1_snap` (`PAD_SOUNDCHANGE_SNAP=1`, hop
+unset) is byte-identical to the Exp 21b 1 s snap run on 24/24. No
+Whisper. Unit tests: 126 pass (main 113; +9 sound-change/pod from #13,
++4 hop tests).
+
+**SponsorBlock-25** (24 episodes, 102 labels). Within-1 s is on the
+0.1 s-rounded per-edge errors used by `sb_score.py`.
+
+| config | found / 102 | FP | median | ≤1 s | ≤2 s | p90 | A/B vs main |
+|---|---|---|---|---|---|---|---|
+| main = flags off | 74 | 28 | 6.7 | 24.3% | 33.8% | 44.1 | – |
+| SNAP, hop 1.0 (Exp 21b) | 72 | 30 | 6.6 | 13.9% | 30.6% | 43.8 | FAIL (≤1 s) |
+| SNAP, hop 0.5 | 74 | 28 | 6.1 | 16.9% | 30.4% | 44.2 | FAIL (≤1 s −7.4 pt) |
+| SNAP, hop 0.25 | 75 | 27 | 6.5 | 16.7% | 30.7% | 43.6 | FAIL (≤1 s −7.6 pt) |
+| SNAP+TRIM, hop 0.25 | 75 | 27 | 6.5 | 16.7% | 30.7% | 43.6 | FAIL (identical to SNAP) |
+| + PODGUARD, hop 0.25 | 75 | 27 | 6.1 | 15.3% | 26.7% | 44.0 | FAIL (≤1 s −9.0 pt) |
+| + POD_MERGE, hop 0.25 | 76 | 31 | 5.7 | 15.8% | 27.0% | 43.8 | FAIL (≤1 s, FP +11%) |
+| + PODGUARD, hop 0.5 | 74 | 28 | 6.1 | 15.5% | 27.7% | 44.3 | FAIL (≤1 s −8.8 pt) |
+
+Stable-5 (23 labels, 17 found by every config except as noted):
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 |
+|---|---|---|---|---|---|---|
+| flags off | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| SNAP 0.25 / +TRIM 0.25 / SNAP 0.5 | 17 | 6 | 5.2 / 5.2 / 5.0 | 11.8% | 26.5% | 32.6 |
+| + PODGUARD 0.25 | 17 | 6 | 4.8 | 11.8% | 26.5% | 32.6 |
+| + POD_MERGE 0.25 | 17 | 7 | 4.8 | 11.8% | 26.5% | 37.9 |
+| + PODGUARD 0.5 | 17 | 6 | 5.2 | 11.8% | 26.5% | 32.6 |
+
+On labels found by both sides (74 for hop 0.25 SNAP; rounded errors):
+≤1 s falls from 25.7% to 16.9% (SNAP 0.25) / 17.6% (SNAP 0.5) / 15.5%
+(PODGUARD 0.25). The all-24 drop is not dilution.
+
+Moved-edge diagnosis (shared labels, start and end counted separately):
+SNAP hop 0.25 moved 92 edges, 34 closer and 58 farther, and of the
+already-within-1 s edges it lost 18 and gained 5. The 1 s SNAP (Exp 21b)
+was 86 moved, 33 closer / 53 farther, lost 19 / gained 3. Typical losses
+are edges main already had within 0.2 s (Huberman starts at 2767.6,
+926.0, 2930.1, 5989.1, 488.8) that the snap pulled 1.7–3.2 s away to a
+nearby strong peak. The finer grid recovered some of the 1 s damage
+(≤1 s 13.9 → 16.7) but most of the collapse remains, so the grid was
+not the cause.
+
+**Owner truth, Unsubscribe 286/287 (17 ads):**
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 | A/B vs main |
+|---|---|---|---|---|---|---|---|
+| main = flags off | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.7 | – |
+| SNAP 1.0 (Exp 21b) | 15/17 | 5 | 4.43 | 20.0% | 36.7% | 20.5 | FAIL |
+| SNAP / +TRIM, hop 0.25 | 15/17 | 5 | 3.59 | 26.7% | 43.3% | 20.6 | FAIL (≤1 s −3.3 pt; median holds) |
+| + PODGUARD / + POD_MERGE, hop 0.25 | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.6 | FAIL strictly (median does not improve; ≤1 s holds) |
+| SNAP, hop 0.5 | 15/17 | 5 | 3.59 | 26.7% | 43.3% | 20.6 | FAIL (≤1 s) |
+| + PODGUARD, hop 0.5 | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.6 | FAIL strictly (median does not improve; ≤1 s holds) |
+
+**Verdict.** No combination passes the A/B rule on SB all-24. The 0.25 s
+and 0.5 s hops help relative to the 1 s snap but still lose 7–9 points
+of ≤1 s. The real failure mode is that a strong change-point near an
+already-good pause/text edge is often the wrong event (a mid-read
+loudness change, a seam inside a pod, a music-bed entrance), and the
+snap is allowed to override a 0.2 s edge with a 2 s one. A finer grid
+just lets it land more precisely on the wrong peak.
+
+The flags stay off. The branch remains safe to merge as dormant code
+because flag-off (and hop-unset SNAP) output is byte-identical to the
+previous measurements. A next experiment, if wanted, is a *gated* snap:
+only move an edge when the current placement is not already near a
+pause or within ~1 s of a word boundary, so already-good edges are left
+alone. That is not measured here.
+
+### Experiment 21d — gated sound-change snap (`PAD_SOUNDCHANGE_SNAP_GATE`, 2026-12-05)
+
+Idea (from Exp 21c): the snap pulls edges main already has within ~0.2 s
+1.7-3.2 s onto a nearby strong peak. Leave an edge alone when it already
+sits on a pause.
+
+Flags, all default off:
+- `PAD_SOUNDCHANGE_SNAP_GATE=1`: skip the snap for an edge that is inside
+  (or within `PAD_SOUNDCHANGE_GATE_TOL`, default 0.1 s, of) an inter-word
+  gap of at least `PAD_SOUNDCHANGE_GATE_GAP` (default 0.5 s) or of a
+  detected silence (the 0.8 s `find_silences` list). Only applies inside
+  the snap; `PAD_SOUNDCHANGE_SNAP=1` is still needed.
+- `PAD_SOUNDCHANGE_SNAP_MAXMOVE=<s>`: cap on how far any snap may move an
+  edge (unset = no cap, the original behaviour).
+
+Thresholds were picked before scoring from a diagnostic on main's matched
+edges (38 within 1 s, 110 beyond): 89% of the within-1 s edges sit inside
+a word gap of at least 0.25 s (76% at 0.5 s), against 67% / 47% of the
+others, and 92% are within 0.2 s of any gap. The gate therefore uses the
+0.5 s gap (tight) and a 0.25 s variant (`g25gap25`); the cap is 1.5 s.
+Unit tests: 129 pass (main 113; +3 gate/cap/default tests on top of the
+hop tests).
+
+**Flag-off identity.** `g_off` (this branch, no `PAD_*`) is byte-identical
+to main (`p13_main`) on 24/24 SponsorBlock episodes.
+
+**SponsorBlock-25** (24 episodes, 102 labels; baseline main 74 / 28 FP /
+6.7 s / 24.3% within 1 s / 33.8% within 2 s / p90 44.1). All gated
+configs use `SNAP_GATE=1`; hop in the label.
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 | A/B (strict) |
+|---|---|---|---|---|---|---|---|
+| ungated SNAP, hop 0.25 (Exp 21c) | 75 | 27 | 6.5 | 16.7% | 30.7% | 43.6 | FAIL (≤1 s) |
+| gate, hop 0.25 (`g25`) | 75 | 27 | 6.7 | 24.7% | 33.3% | 43.6 | no gain: median equal |
+| gate + PODGUARD, hop 0.25 (`g25pg`) | 75 | 27 | 6.3 | 24.0% | 34.0% | 44.0 | FAIL (≤1 s −0.3 pt = 1 edge) |
+| gate, hop 0.5 (`g50`) | 74 | 28 | 6.7 | 23.0% | 32.4% | 44.2 | FAIL (≤1 s) |
+| gate + PODGUARD, hop 0.5 (`g50pg`) | 74 | 28 | 5.9 | 23.0% | 33.8% | 44.3 | FAIL (≤1 s −1.3 pt) |
+| gate + MAXMOVE 1.5, hop 0.25 (`g25c`) | 74 | 28 | 6.7 | 25.0% | 33.8% | 44.1 | no gain: median equal |
+| gate, gap 0.25, hop 0.25 (`g25gap25`) | 74 | 28 | 6.7 | 25.0% | 34.5% | 43.8 | no gain: median equal |
+| gate + PODGUARD + POD_MERGE, hop 0.25 (`g25pod`) | 76 | 30 | 5.7 | 25.0% | 34.9% | 43.9 | **PASS** (FP +7%, recall +0.020) |
+| *control:* POD_MERGE (+PODGUARD, no snap) (`g_podonly`) | 75 | 31 | 6.1 | 25.3% | 34.7% | 44.0 | PASS on medians/≤1 s; FP +10.7% |
+
+Stable-5 (23 labels): main 17 found / 6 FP / 5.2 / 11.8% / 20.6% / p90 32.6.
+
+| config | found | FP | median | ≤1 s | ≤2 s | p90 |
+|---|---|---|---|---|---|---|
+| `g25` | 17 | 6 | 5.2 | 8.8% | 20.6% | 32.6 |
+| `g25pg` | 17 | 6 | 4.8 | 8.8% | 23.5% | 32.6 |
+| `g50` / `g50pg` | 17 | 6 | 5.4 / 5.2 | 8.8% | 20.6% / 23.5% | 32.6 |
+| `g25c` | 17 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| `g25gap25` | 17 | 6 | 5.4 | 11.8% | 23.5% | 32.6 |
+| `g25pod` | 17 | 7 | 4.8 | 8.8% | 23.5% | 37.9 |
+| `g_podonly` | 17 | 7 | 5.2 | 11.8% | 20.6% | 37.9 |
+
+The stable-5 ≤1 s drops of 3.0 pt are one edge of 34. The extra stable-5
+false block and the p90 rise (32.6 → 37.9) come from POD_MERGE itself
+(`g_podonly` has them too).
+
+Shared labels (74 labels found by both main and the config; errors
+rounded to 0.1 s): main median 6.7 / ≤1 s 25.7% / ≤2 s 33.8%.
+
+| config | median | ≤1 s | ≤2 s | p90 |
+|---|---|---|---|---|
+| `g25` | 6.7 | 25.7% | 33.1% | 43.8 |
+| `g25pg` | 6.3 | 25.0% | 33.8% | 44.1 |
+| `g50` / `g50pg` | 6.7 / 5.85 | 24.3% / 24.3% | 32.4% / 33.8% | 44.2 / 44.3 |
+| `g25c` | 6.7 | 26.4% | 33.8% | 44.1 |
+| `g25gap25` | 6.7 | 26.4% | 34.5% | 43.8 |
+| `g25pod` | 5.7 | 25.7% | 34.5% | 44.1 |
+| `g_podonly` | 6.3 | 26.4% | 34.5% | 44.1 |
+
+**Owner truth, Unsubscribe 286/287 (17 ads)**: main 15/17, 5 FP, median
+3.59, ≤1 s 30.0%, ≤2 s 43.3%, p90 20.7. Every gated config also finds
+15/17 with 5 FP, median 3.59 and ≤2 s 43.3%. ≤1 s is 30.0% for `g25pg`,
+`g50pg`, `g25c`, `g25pod` and `g_podonly` (identical to main) and 26.7%
+for `g25`, `g50`, `g25gap25` (one edge). So on owner truth the gated
+snap is neutral: it no longer hurts (Exp 21b: 4.43 s; Exp 21c: 26.7%),
+but nothing improves, and POD_MERGE alone changes nothing there.
+
+**Edges that moved** (labels found by both sides; start and end counted
+separately; "lost/gained" = crossed the 1 s line):
+
+| config vs main | moved | closer | farther | lost ≤1 s | gained ≤1 s |
+|---|---|---|---|---|---|
+| ungated SNAP 0.25 (Exp 21c) | 92 | 34 | 58 | 18 | 5 |
+| `g25` | 26 | 12 | 14 | 2 | 2 |
+| `g25pg` | 20 | 8 | 12 | 2 | 1 |
+| `g50` | 29 | 11 | 18 | 3 | 1 |
+| `g50pg` | 25 | 9 | 16 | 3 | 1 |
+| `g25c` | 11 | 4 | 7 | 0 | 1 |
+| `g25gap25` | 16 | 10 | 6 | 0 | 1 |
+| `g25pod` | 24 | 10 | 14 | 2 | 2 |
+| `g_podonly` | 4 | 2 | 2 | 0 | 1 |
+| `g25pod` vs `g_podonly` (the snap's own effect) | 20 | 8 | 12 | 2 | 1 |
+
+**What it shows.**
+1. The gate removes the damage: moved edges fall from 92 to 11-29 and
+   within-1 s losses from 18 to 0-3. The ≤1 s loss of Exp 21b/21c is gone.
+2. The gate also removes almost all of the benefit. Among edges that
+   still move, closer and farther are roughly even (12/14 for `g25`;
+   `g25gap25` is the only config clearly net-closer, 10/6). The snap on
+   top of POD_MERGE moves 20 edges, 8 closer and 12 farther, for a net
+   gain of one within-1 s edge.
+3. The one config that passes the rule on all-24, `g25pod`, gets its
+   gain from POD_MERGE, not from the snap: `g_podonly` already gives
+   75 / 31 FP / 6.1 / 25.3%. The snap adds one more label found, FP
+   31 → 30 and median 6.1 → 5.7, within 1-2 edges of noise, and costs
+   0.3 pt of ≤1 s.
+4. POD_MERGE's own FP is +3 on all-24 (+10.7%, at the limit of the rule)
+   and +1 on the stable-5; its median gain does not show up on owner truth
+   (no change).
+
+**A/B verdict.** No configuration improves both SB all-24 and owner truth.
+`g25pod` passes SB all-24 and the shared-label check (median 5.7 vs
+6.7, ≤1 s 25.7% vs 25.7%), is neutral on owner truth (median equal, ≤1 s
+equal), and fails strict reading on stable-5 (≤1 s −3.0 pt = one edge;
+p90 +5.3 s from POD_MERGE). The differences behind that pass are one or two
+labels or edges out of 102, with tuning and scoring on the same set.
+
+**Recommendation recorded.** Snap gating works as a harm fix but the sound-change snap
+has no demonstrated benefit even when gated, so no snap flag should be enabled.
+POD_MERGE is the part with a possible small recall/median gain; it needs a
+held-out check (and an FP look) before it is considered separately.
 
 ## Experiment 22 — repeat-ad detector: ad copy that recurs across a show's episodes (2026-11-29, flag OFF)
 
@@ -2321,21 +2945,130 @@ Athletic partial). Flag stays off; not proposed for merge. The useful
 part is the corroborator (grow) path; next would be grow-only mode plus
 a better partial rule.
 
-### Experiment 22c — rebased onto main (2026-12-04; no new numbers)
+### Experiment 22c — rebased onto main; refreshed onto a9289be (2026-12-04 / 12-05; flag OFF)
 
 PR #9 (`grok/repeat-ads`) was stacked on `grok/bumper-anchor`; main now
 has #5, #10, #11 (music-bed) and #12 (Exp 18/19 repeat-anchor, which
-superseded #8). This branch carries only #9's own three commits on top
-of main. One conflict, in `detect_ad_blocks`, where #9 widened the
-`_bumper_anchor_blocks` call (`PAD_BUMPER_ANCHOR or PAD_REPEAT_ADS`)
-and main added `_final_floor_recheck`. Resolution: anchor/repeat call,
-then the ported sound-change snap/trim, then the final floor re-check,
-so the re-check also covers blocks moved by this PR's stages.
-`PAD_REPEAT_ADS` stays off by default and the Exp 22 numbers above are
-unchanged (measured on the pre-rebase branch). Numbered Exp 22 / 22b /
-22c so they do not clash with PR #13 (the sound-change rebase of #7),
-which uses Exp 17, 17b, 20, 20b, 20c and 21; main itself ends at 19.
-The PR #7 snap port in this commit still duplicates that PR's code
-(now in #13); whichever of the two merges second will need to drop it.
-Flag-off check: see the PR body. Not proposed for merge (fails the
-TESTS.md rule, see 22b).
+superseded #8). The first rebase (PR #14) carried only #9's own three
+commits and resolved one conflict in `detect_ad_blocks`, where #9 widened
+the `_bumper_anchor_blocks` call (`PAD_BUMPER_ANCHOR or PAD_REPEAT_ADS`)
+and main added `_final_floor_recheck`.
+
+Refresh onto main a9289be (PR #13 merged: sound-change snap/trim, pod
+guard, pod merge, hop and gate, all flags off): origin/main was merged
+into the branch (no force-push). #14's own copy of the sound-change
+code (flags, `_spec_per_second`, `_soundchange_curve`,
+`_soundchange_snap_edges`, `_soundchange_trim_starts` and the
+`detect_ad_blocks` call) was dropped, so main's version from #13 is the
+only one. One interface change: main's `_soundchange_snap_edges` follows
+`PAD_SOUNDCHANGE_PODGUARD`; it now takes an optional `guard=None`
+argument (None = follow the flag, so default behaviour is unchanged) and
+the repeat-ad re-snap passes `guard=True` as it did in #9. EVAL_LOG:
+#14's Exp 22 / 22b / 22c sit after #13's Exp 21–21d and before main's
+Exp 23. `PAD_REPEAT_ADS` stays off by default. The A/B re-score on main
+a9289be is in the Exp 22d entry below.
+
+## Experiment 23 — port leftover PR #1 / PR #4 behaviour onto main (2026-12-04, flags OFF)
+
+PRs #1 (`blab-validation`) and #4 (`fix/p1-bugs`) were opened in November, before
+the mutual-review workflow, and sat unmerged about a month behind main. This
+entry is the line-by-line comparison against main tip `f10e01d` and the port of
+what was still missing. Detection and parser behaviour that is not already on
+main sits behind flags that default off. Non-detection work that would fight
+main's later checkpoint / crash-cap / resume path is documented and not ported.
+
+### Already on main (not ported)
+
+PR #1 eval harness (`eval/score_segments.py`, `eval/run_blab_eval.py`,
+`eval/regression_ab.py`, `eval/README.md`, `eval/results/*`): main has the same
+files. `regression_ab.py` and the four `eval/results/` write-ups are identical
+to #1. `score_segments.py` on main is a later superset (coverage matching,
+edge-error metrics, generic GT loader — commit `8ca7db6`). `run_blab_eval.py` on
+main already handles 5-tuple blocks via `_span`. The README and `.gitignore`
+on main are supersets of #1.
+
+PR #1 detector pieces already on main:
+- `OPEN_CUES` entries `"our good friends at"` / `"good friends at"`
+  (`pipeline/run_pipeline.py` ~472).
+- YouTube-style show-notes sponsor extraction, including unknown TLDs such as
+  `bitbox.swiss`: `_sponsors_from_ad_context_urls` (~956) and `_SPONSOR_TLD_RE`
+  (includes `swiss`). Production and eval share one parser.
+
+PR #4 pieces already on main (often under different names, and more complete
+than #4's incomplete patch):
+- TLD consolidation: shared `URL_TLDS` (includes `"me"`) used by
+  `extract_sponsors`, `find_url_positions`, and the cluster-anchor check;
+  `split_rescue._TLDS` and `transcript_diff.TRIM_TLDS` are documented as
+  equal to that set. #4's new `pipeline/tlds.py` omitted `"me"` and never
+  wired `find_url_positions`.
+- File locking: `state_lock()` / `save_state()` take an exclusive `fcntl.flock`
+  (M28/M29). #4 imported `fcntl` but never called `flock`.
+- Download HTTP / ffprobe checks: `download()` classifies retryable HTTP
+  errors, verifies a sidecar, and will not trust a legacy file on ffprobe
+  duration alone. #4 imported `urllib.error` but did not implement the checks.
+- The heat-map "end-time ceil" fix was also only a claimed title item in #4
+  (`import math`, never used). Main votes `range(int(s), int(e) + 1)`. That
+  disagrees with `range(int(s), ceil(e))` only when `e` is an integer, which
+  would change detection, so it is not ported.
+
+### Not ported, with reason
+
+`cleanup_work_dir` (delete `original.mp3`, chunk transcripts, the `B/` second
+download, and an empty work dir on any `process_episode` exception). Main now
+has `--resume` / `checkpoint.json` and a `PROCESS_MAX_CRASHES` cap
+(`_record_process_crash`). Wiping the work dir on a crash would throw away a
+resumable A transcript and force a re-download of both copies. Not ported.
+
+### Ported, flags default off
+
+- `PAD_DUP_EVIDENCE_GATE=1`: `_span_has_ad_evidence` on `find_duplicate_segments`.
+  A verbatim-repeat cluster may vote only if its span carries a spoken URL,
+  promo/CTA wording, an opening cue, or a description-sponsor mention. Without
+  the gate, interview pet-phrase repeats match the 8-word shingle rule
+  (BLAB `iICjXqb-jmI`: 6 of 7 false-positive blocks).
+- `PAD_PROMO_CODE_CTA=1`: wider lead-ins (`using` / `with` / `use the code X`),
+  a 20 s floor for `code-` CTA blocks (BLAB `1mYpuu5Wcjw` BetUS 20–30 s spots),
+  and a bounded `[anchor-45 s, anchor+15 s]` fallback when cue/pause expansion
+  fails (BLAB `1m1ye7pTgs0`). Stopwords and long `-ing`/`-ed` participles are
+  rejected (the SN 1103 A/B that caught 4 false positives from a looser pattern
+  is preserved).
+- `PAD_ET_PARSE_ITEMS=1`: ElementTree `parse_items` with regex fallback. #4's
+  version re-serialised each `<item>` with `ET.tostring()`, which rewrites
+  namespace prefixes (`psc:` → `ns0:`) and silently dropped `rss_chapters`.
+  This port slices the raw `<item>` bodies the same way the regex parser does
+  and keeps main's `transcript_tags` plus the 2026-11-11 transcript-rule
+  comment. Ill-formed XML or an item-count mismatch falls back to the regex
+  parser. Flag off is main's regex parser unchanged.
+
+### Parity and tests
+
+Feed-parser parity (`eval/feed_parser_parity.py`): regex and ElementTree
+returned identical items and fields on 13 feeds (the live Security Now and
+Unsubscribe feeds plus 10 cached dataset feeds and the Unsubscribe owner-eval
+feed). Unit tests: 113 passed (main 103 + 10 in `tests/test_legacy_port.py`),
+including flag-off pins of main's promo-code and duplicate behaviour.
+
+### Flag-off identity vs main (SponsorBlock-25, cached transcripts, no Whisper)
+
+`detect_ad_blocks` on the 24 cached SB-25 transcripts in `/workspace/sb25/ep`
+(Unsubscribe 287 audio is unavailable, same as earlier rounds): flag-off
+output is byte-identical to main on all 24 episodes (102 labels).
+
+### Flags-on, informational only (not a keep/drop A/B for landing default-on)
+
+Both detection flags on, same 24 cached transcripts, 102 labels:
+
+| set | ads found | false blocks | median | within 1 s | within 2 s | p90 |
+|---|---|---|---|---|---|---|
+| flag off = main | 74 | 28 | 6.7 s | 24.3% | 33.8% | 44.1 s |
+| both flags on | 74 | 24 | 6.1 s | 24.3% | 33.8% | 44.1 s |
+
+Recall holds, false blocks 28 → 24, median 6.7 → 6.1 s, within 1 s / 2 s / p90
+hold. On the 74 shared labels: median 6.7 → 6.15 s, within 1 s 25.7% holds.
+On the stable-5 episodes (23 labels / 17 matched): recall and edges identical,
+false blocks 6 → 5. Ten episodes differ; the four dropped blocks are
+duplicate/reverb or duplicate/url votes that no longer pass the evidence gate
+(e.g. Acquired Seinfeld 234–283, two Unsubscribe AI-slop fragments, SN 1102
+"shell"). Remaining diffs are small edge moves where a `code-` CTA now
+contributes a vote. This is not a request to default the flags on; it is the
+score of the ported behaviour for Muse's review.
