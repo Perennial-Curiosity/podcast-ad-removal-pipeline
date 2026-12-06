@@ -2894,3 +2894,63 @@ duplicate/reverb or duplicate/url votes that no longer pass the evidence gate
 "shell"). Remaining diffs are small edge moves where a `code-` CTA now
 contributes a vote. This is not a request to default the flags on; it is the
 score of the ported behaviour for Muse's review.
+
+## Experiment 26 — learned edge picker infrastructure (PAD_EDGE_RANKER, flag OFF), 2026-12-05
+
+Infrastructure only (Nathan, t60u/t64u): `pipeline/edge_ranker.py` + `eval/edge_ranker/`.
+No model is shipped and nothing was tuned; the run below only proves the plumbing.
+
+* Flag-off identity: `detect_ad_blocks` on the 24 cached SB transcripts is byte-identical
+  to main a9289be (block JSON and logs) on 24/24 episodes.
+* Online == offline: with a model trained on SB minus Vergecast (semantic head
+  `head_vergecast`), the pipeline stage and the harness produce identical blocks on
+  the 3 Vergecast episodes.
+* Harness scorer reproduces sb_score on main: 74/102, 28 FP, median 6.69 s, 24.3% / 33.8%.
+
+### Plumbing check — SB all-24, leave-one-show-out, default settings (NOT a verdict)
+
+Margin 0.1, tol 0.5 s, per-fold Exp 24 semantic heads, owner 286/287 never used.
+
+| config | found | FP | median | <=1s | <=2s | p90 |
+|---|---|---|---|---|---|---|
+| main | 74/102 | 28 | 6.69 | 24.3% | 33.8% | 44.1 |
+| ranker LR | 73/102 | 29 | 7.03 | 19.9% | 30.1% | 44.1 |
+| ranker GBT | 74/102 | 28 | 7.03 | 20.9% | 29.1% | 44.6 |
+
+LR moved 69 matched edges (31 closer, 38 farther; 9 lost / 2 gained within 1 s);
+GBT moved 35 (13 / 22; 5 lost / 0 gained). Bootstrap 95% CI of the within-1 s change:
+LR (-9.8, +1.1) pp, GBT (-6.9, -0.7) pp. With 102 noisy labels (rotated inserted ads)
+and 2-3k candidate rows per fold this is expected to be weak; the numbers say the
+pipeline runs end to end, not whether the idea works. The real test is the held-out
+hand-marked set.
+
+### Experiment 26b — all-SponsorBlock semantic head, LOSO re-run, label-tolerance sweep (2026-12-06)
+
+Plumbing check only, not a verdict. `ranker.py train-sem-head` trained one potion-base-8M head on all 24 SB
+episodes (37,687 sentences, 2,363 positive, 8 shows; labels as Exp 24; Unsubscribe 286/287 never used).
+Its inner leave-one-show-out AUC is 0.775, identical to Exp 24's pooled 0.775; in-sample AUC 0.921, tau 0.20.
+Using it in the LOSO check makes the semantic features **in-sample** (the head has seen every test show's
+labels); the ranker itself is still trained leave-one-show-out. Margin 0.1, label tol 0.5 s.
+
+| config | found | FP | median | <=1s | <=2s | p90 |
+|---|---|---|---|---|---|---|
+| main | 74/102 | 28 | 6.69 | 24.3% | 33.8% | 44.1 |
+| Exp 26 LR (per-fold heads) | 73/102 | 29 | 7.03 | 19.9% | 30.1% | 44.1 |
+| Exp 26b LR (all-data head) | 73/102 | 29 | 6.75 | 19.9% | 30.1% | 44.1 |
+| Exp 26 GBT (per-fold heads) | 74/102 | 28 | 7.03 | 20.9% | 29.1% | 44.6 |
+| Exp 26b GBT (all-data head) | 74/102 | 28 | 7.06 | 20.9% | 31.8% | 44.1 |
+
+Moved-edge diagnostic: LR 68 moved (30 closer, 38 farther; 9 lost / 2 gained within 1 s), GBT 34 moved (11 closer,
+23 farther; 6 lost / 1 gained). Bootstrap 95% CI of the within-1 s change: LR (-9.8, +1.1) pp, GBT (-7.8, +0.7) pp.
+Giving the semantic feature in-sample labels did not help, so the semantic score is not what limits the picker here.
+
+Label-tolerance sweep (all-data head, LOSO; the 0.5 s rows equal the table above):
+
+| tol | LR found/FP/median/<=1s | GBT found/FP/median/<=1s |
+|---|---|---|
+| 0.25 s | 73 / 29 / 6.38 / 17.8% | 73 / 29 / 6.82 / 24.7% |
+| 0.5 s | 73 / 29 / 6.75 / 19.9% | 74 / 28 / 7.06 / 20.9% |
+| 1.0 s | 74 / 28 / 6.85 / 16.9% | 73 / 29 / 7.03 / 16.4% |
+
+No tolerance passes the A/B rule. The tolerance changes which edges move but not the verdict; the default stays 0.5 s.
+Flag-off output stays byte-identical to main on 24/24.

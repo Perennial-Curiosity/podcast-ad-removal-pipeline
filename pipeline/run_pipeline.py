@@ -376,6 +376,13 @@ SOUNDCHANGE_PODGUARD = os.environ.get("PAD_SOUNDCHANGE_PODGUARD") == "1"
 # next to an accepted block (or next to a URL suspect for another brand)
 # and merge neighbouring ad blocks whose gap is tiny or reads as an ad.
 POD_MERGE = os.environ.get("PAD_POD_MERGE") == "1"
+# Learned edge picker (OFF by default; PAD_EDGE_RANKER=1 plus
+# PAD_EDGE_RANKER_MODEL=<model.json>). Re-places each final block edge at
+# the best-scoring candidate within EDGE_RANKER_WINDOW s when it beats
+# keeping the edge by the model's margin. No-op when the model file is
+# missing or needs an input that is unavailable. See pipeline/edge_ranker.py
+# and eval/edge_ranker/README.md.
+EDGE_RANKER = os.environ.get("PAD_EDGE_RANKER") == "1"
 POD_GAP_S = 45.0
 POD_TIGHT_GAP_S = 6.0
 # Exp 20b: promotion needs sponsorship language (strong commercial or an
@@ -3281,6 +3288,42 @@ def _final_floor_recheck(blocks, pre_stage, duration):
                 f"dropped ({len(srcs)} pre-stage sources)")
     return out
 
+def _edge_ranker_blocks(blocks, words, mp3_path, duration, slots=None, phase="detect"):
+    """PAD_EDGE_RANKER: see pipeline/edge_ranker.py. Returns blocks
+    unchanged (and logs why) when the model or an input is unavailable.
+    A model that uses slot-diff candidates ("slot" in its requires) is
+    deferred out of detect_ad_blocks (phase "detect") and applied by
+    run_slot_flow with the gated slots (phase "slots"), or by
+    _run_dynamic_for_episode without slots when no slots exist
+    (phase "final"), so inference sees the candidates it trained on."""
+    path = os.environ.get("PAD_EDGE_RANKER_MODEL", "")
+    if not path or not os.path.exists(path):
+        log(f"  edge ranker: no model file ({path or 'PAD_EDGE_RANKER_MODEL unset'}); skipped")
+        return blocks
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import edge_ranker as _er
+        model = _er.load_model(path)
+        if _er.model_uses_slots(model):
+            if phase == "detect":
+                log("  edge ranker: model uses slot-diff candidates; deferred to the slot flow")
+                return blocks
+        elif phase != "detect":
+            return blocks  # slot-free model: already applied in detect_ad_blocks
+        out, info = _er.rerank_blocks(
+            sorted(blocks), words, mp3_path=mp3_path, duration=duration, model=model,
+            slots=slots, sem_model_dir=os.environ.get("PAD_EDGE_RANKER_SEM_MODEL") or None,
+            min_len=EDGE_MIN_AD_LEN, max_len=MAX_AD_LEN)
+    except Exception as exc:  # never break detection on the experimental stage
+        log(f"  edge ranker: failed ({exc!r}); skipped")
+        return blocks
+    for m in info.get("moves", []):
+        log(f"  edge ranker: {m}")
+    if info.get("skipped"):
+        log(f"  edge ranker: skipped ({info['skipped']})")
+    return out
+
+
 def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
                      own_domains=None, candidates_out=None, own_identity=None,
                      audio_duration=None):
@@ -4181,6 +4224,12 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
             continue
         _checked.append((s, e, l))
     blocks = _checked
+
+    # Learned edge picker (flag off by default). Last edge stage, so the
+    # offline harness (eval/edge_ranker) sees exactly these inputs.
+    if EDGE_RANKER and blocks:
+        blocks = _edge_ranker_blocks(blocks, words, mp3_path,
+                                     audio_duration or duration)
 
     # Suspect reel (2026-10-22, per the owner): low-confidence candidates
     # that did not become marked blocks. Replaces the old cluster-popular
@@ -9597,6 +9646,10 @@ def run_slot_flow(work, a_words, a_duration, a_mp3_path, a_sha256, b_url,
     for s in gated:
         s["label"] = _slot_name_from_mentions(s, a_words, nw_a,
                                               desc_sponsors, house_plugs)
+    if EDGE_RANKER:
+        blocks = _edge_ranker_blocks(
+            blocks, a_words, a_mp3_path, a_duration,
+            slots=[(g["start"], g["end"]) for g in gated], phase="slots")
     merged, sources = _merge_slots(blocks, gated, a_words, candidates,
                                    sponsors, house_plugs)
     result["status"] = "slots"
@@ -9606,6 +9659,23 @@ def run_slot_flow(work, a_words, a_duration, a_mp3_path, a_sha256, b_url,
     _write_align_result(work, a_sha256, b_sha256, aligned, gated,
                         rejected, guards)
     return result
+
+
+def _run_dynamic_for_episode(item, pcfg, state, work, mp3_path, words,
+                             duration, sponsors, desc_sponsors,
+                             own_domains, candidates, blocks, rank=True):
+    """_run_dynamic_for_episode_inner plus the deferred edge-ranker stage:
+    a slot-using model that did not run inside run_slot_flow (status != slots: no slots, static
+    feed, failed B download...) runs here on the detector blocks without
+    slots. Identical to the inner function when PAD_EDGE_RANKER is off.
+    rank=False for re-runs on stored (already final) blocks."""
+    info = _run_dynamic_for_episode_inner(
+        item, pcfg, state, work, mp3_path, words, duration, sponsors,
+        desc_sponsors, own_domains, candidates, blocks)
+    if EDGE_RANKER and rank and info["dynamic_status"] != "slots":
+        info["blocks"] = _edge_ranker_blocks(
+            info["blocks"], words, mp3_path, duration, slots=None, phase="final")
+    return info
 
 
 def _dynamic_flag_status(pcfg, state):
@@ -9647,9 +9717,9 @@ def _record_dynamic_flag(state, status, probe_episode, source):
     }
 
 
-def _run_dynamic_for_episode(item, pcfg, state, work, mp3_path, words,
-                             duration, sponsors, desc_sponsors,
-                             own_domains, candidates, blocks):
+def _run_dynamic_for_episode_inner(item, pcfg, state, work, mp3_path, words,
+                                   duration, sponsors, desc_sponsors,
+                                   own_domains, candidates, blocks):
     """Probe/flag/config logic + B flow for one episode (DESIGN.md
     sections 1-2, 9). Returns a dict with the blocks to publish
     (merged or detector-only), their sources, and the per-episode
