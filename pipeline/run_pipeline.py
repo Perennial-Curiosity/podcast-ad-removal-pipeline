@@ -387,6 +387,21 @@ POD_MERGE_STRICT = os.environ.get("PAD_POD_MERGE_STRICT") == "1"
 POD_TOUCH_GAP_S = 1.0
 POD_END_GAP_S = 1.5
 POD_END_PAD_S = 0.5
+# Exp 24: semantic sentence-level edge scan (OFF by default;
+# PAD_SEMANTIC_EDGE=1). Each final block edge is re-placed at a sentence
+# boundary where a small static sentence-embedding model plus a logistic
+# head (PAD_SEMANTIC_MODEL = model2vec dir, PAD_SEMANTIC_HEAD = head JSON,
+# both read at call time) says the ad starts/ends: an ad-like first/last
+# sentence extends outward through contiguous ad-like sentences; a
+# content-like one moves inward to the first/last run of two ad-like
+# sentences. Windows: start [-45, +30] s, end [-30, +45] s around the
+# edge; moves capped at PAD_SEMANTIC_MAXMOVE (20 s), never across a
+# neighbouring block, never below half the block, never cutting off a
+# sponsor mention; the existing pause/sentence snap runs afterwards.
+SEMANTIC_EDGE = os.environ.get("PAD_SEMANTIC_EDGE") == "1"
+SEMANTIC_OUT_S = 45.0
+SEMANTIC_IN_S = 30.0
+SEMANTIC_MIN_MOVE_S = 0.5
 SOUNDCHANGE_TRIM_S = 90
 SOUNDCHANGE_TRIM_PCT = 98.0
 SOUNDCHANGE_TRIM_MIN_S = 8
@@ -3281,6 +3296,218 @@ def _final_floor_recheck(blocks, pre_stage, duration):
                 f"dropped ({len(srcs)} pre-stage sources)")
     return out
 
+# ---- Exp 24: semantic sentence-level edge scan (PAD_SEMANTIC_EDGE) ----
+_SEM = {}
+
+
+def _sem_model(model_dir):
+    """Load a model2vec static embedding model (tokenizer.json +
+    model.safetensors) with numpy only. Cached per directory."""
+    if model_dir in _SEM:
+        return _SEM[model_dir]
+    import numpy as np
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
+    onnx_path = os.path.join(model_dir, "model_quantized.onnx")
+    if os.path.exists(onnx_path):
+        # Small transformer sentence encoder (e.g. all-MiniLM-L6-v2 int8).
+        import onnxruntime as ort
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 1
+        so.inter_op_num_threads = 1
+        sess = ort.InferenceSession(onnx_path, so, providers=["CPUExecutionProvider"])
+        tok.enable_truncation(128)
+        _SEM[model_dir] = (tok, sess, None)
+        return _SEM[model_dir]
+    raw = open(os.path.join(model_dir, "model.safetensors"), "rb").read()
+    n = int.from_bytes(raw[:8], "little")
+    hdr = json.loads(raw[8:8 + n])
+    name = [k for k in hdr if k != "__metadata__"][0]
+    meta = hdr[name]
+    dt = {"F32": np.float32, "F16": np.float16}[meta["dtype"]]
+    a, b = meta["data_offsets"]
+    emb = np.frombuffer(raw[8 + n + a:8 + n + b], dtype=dt).reshape(meta["shape"]).astype(np.float32)
+    special = set()
+    for t in ("[CLS]", "[SEP]", "[PAD]"):
+        i = tok.token_to_id(t)
+        if i is not None:
+            special.add(i)
+    _SEM[model_dir] = (tok, emb, special)
+    return _SEM[model_dir]
+
+
+def _sem_sentences(words, max_words=40, gap_s=1.0):
+    """Split timed words into sentences: after .?! , at a gap >= gap_s,
+    or every max_words words. Returns [(start, end, text)]."""
+    out, cur = [], []
+    ws = sorted(words)
+    for k, w in enumerate(ws):
+        if cur and (w[0] - cur[-1][1] >= gap_s or len(cur) >= max_words):
+            out.append((cur[0][0], cur[-1][1], " ".join(x[2].strip() for x in cur)))
+            cur = []
+        cur.append(w)
+        if w[2].strip()[-1:] in ".?!":
+            out.append((cur[0][0], cur[-1][1], " ".join(x[2].strip() for x in cur)))
+            cur = []
+    if cur:
+        out.append((cur[0][0], cur[-1][1], " ".join(x[2].strip() for x in cur)))
+    return out
+
+
+def _sem_embed(texts, model_dir):
+    """Mean of static token embeddings per text, L2-normalised."""
+    import numpy as np
+    tok, emb, special = _sem_model(model_dir)
+    if special is None:
+        return _sem_embed_onnx(texts, tok, emb)
+    out = np.zeros((len(texts), emb.shape[1]), np.float32)
+    for k, enc in enumerate(tok.encode_batch(list(texts), add_special_tokens=False)):
+        ids = [i for i in enc.ids if i not in special and i < len(emb)]
+        if ids:
+            v = emb[ids].mean(0)
+            out[k] = v / (np.linalg.norm(v) + 1e-8)
+    return out
+
+
+def _sem_embed_onnx(texts, tok, sess, batch=64):
+    """Mean-pooled, L2-normalised transformer sentence embeddings."""
+    import numpy as np
+    names = [i.name for i in sess.get_inputs()]
+    outs = []
+    for k in range(0, len(texts), batch):
+        encs = tok.encode_batch(list(texts[k:k + batch]))
+        L = max(len(e.ids) for e in encs)
+        ids = np.zeros((len(encs), L), np.int64)
+        am = np.zeros((len(encs), L), np.int64)
+        for r, e in enumerate(encs):
+            ids[r, :len(e.ids)] = e.ids
+            am[r, :len(e.ids)] = 1
+        feed = {"input_ids": ids, "attention_mask": am}
+        if "token_type_ids" in names:
+            feed["token_type_ids"] = np.zeros_like(ids)
+        h = sess.run(None, {n: feed[n] for n in names})[0]
+        m = am[:, :, None].astype(np.float32)
+        v = (h * m).sum(1) / np.maximum(m.sum(1), 1e-9)
+        outs.append(v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-8))
+    return np.vstack(outs).astype(np.float32) if outs else np.zeros((0, 384), np.float32)
+
+
+def _sem_features(E):
+    """Sentence features: [previous, current, next] embeddings."""
+    import numpy as np
+    z = np.zeros((1, E.shape[1]), np.float32)
+    prev = np.vstack([z, E[:-1]]) if len(E) else E
+    nxt = np.vstack([E[1:], z]) if len(E) else E
+    return np.hstack([prev, E, nxt])
+
+
+def _sem_probs(sents, model_dir, head):
+    import numpy as np
+    if not sents:
+        return np.zeros(0)
+    X = _sem_features(_sem_embed([t for _, _, t in sents], model_dir))
+    z = X @ np.asarray(head["w"], np.float32) + float(head["b"])
+    return 1.0 / (1.0 + np.exp(-z))
+
+
+def _sem_has_mention(text, sponsors):
+    t = " " + re.sub(r"[^a-z0-9. ]+", " ", text.lower()) + " "
+    for sp in sponsors or []:
+        for v in sp.get("variants", ()):
+            v = str(v).lower().strip()
+            if len(v) >= 3 and re.search(r"(?<![a-z0-9])" + re.escape(v) + r"(?![a-z0-9])", t):
+                return True
+    return False
+
+
+def _semantic_edges(blocks, words, sponsors, model_dir=None, head=None, maxmove=None):
+    """Exp 24 (PAD_SEMANTIC_EDGE): re-place block edges at semantic
+    sentence boundaries. Returns blocks unchanged when the model or head
+    is unavailable."""
+    model_dir = model_dir or os.environ.get("PAD_SEMANTIC_MODEL")
+    if head is None:
+        hp = os.environ.get("PAD_SEMANTIC_HEAD")
+        if not hp or not os.path.exists(hp):
+            log("  semantic edge: no head (PAD_SEMANTIC_HEAD); skipped")
+            return blocks
+        head = json.load(open(hp))
+    if not model_dir or not os.path.isdir(model_dir) or not blocks or not words:
+        log("  semantic edge: no model (PAD_SEMANTIC_MODEL); skipped")
+        return blocks
+    if maxmove is None:
+        maxmove = _env_float("PAD_SEMANTIC_MAXMOVE", 20.0)
+    tau = float(head.get("tau", 0.5))
+    sents = _sem_sentences(words)
+    if not sents:
+        return blocks
+    p = _sem_probs(sents, model_dir, head)
+    A = [x[0] for x in sents]
+    B = [x[1] for x in sents]
+    import bisect
+    blocks = sorted(blocks)
+    out = []
+    for bi, blk in enumerate(blocks):
+        s, e = blk[0], blk[1]
+        rest = tuple(blk[2:])
+        lo = blocks[bi - 1][1] + 0.5 if bi > 0 else 0.0
+        hi = blocks[bi + 1][0] - 0.5 if bi + 1 < len(blocks) else float("inf")
+        min_len = 0.5 * (e - s)
+        # ---- start
+        ns = s
+        k = max(0, bisect.bisect_right(A, s) - 1)
+        if B[k] <= s and k + 1 < len(A):
+            k += 1
+        if k < len(A) and A[k] < e:
+            if p[k] >= tau:
+                j = k
+                while j - 1 >= 0 and p[j - 1] >= tau and A[j - 1] >= s - SEMANTIC_OUT_S:
+                    j -= 1
+                ns = min(s, A[j])
+            else:
+                j = k + 1
+                while j + 1 < len(A) and A[j] <= s + SEMANTIC_IN_S:
+                    if p[j] >= tau and p[j + 1] >= tau:
+                        break
+                    j += 1
+                if j + 1 < len(A) and A[j] <= s + SEMANTIC_IN_S and p[j] >= tau:
+                    cut = " ".join(sents[m][2] for m in range(k, j))
+                    if not _sem_has_mention(cut, sponsors):
+                        ns = A[j]
+        # ---- end
+        ne = e
+        k = bisect.bisect_left(B, e)
+        if k >= len(B):
+            k = len(B) - 1
+        if A[k] >= e and k > 0:
+            k -= 1
+        if B[k] > s:
+            if p[k] >= tau:
+                j = k
+                while j + 1 < len(B) and p[j + 1] >= tau and B[j + 1] <= e + SEMANTIC_OUT_S:
+                    j += 1
+                ne = max(e, B[j])
+            else:
+                j = k - 1
+                while j - 1 >= 0 and B[j] >= e - SEMANTIC_IN_S:
+                    if p[j] >= tau and p[j - 1] >= tau:
+                        break
+                    j -= 1
+                if j - 1 >= 0 and B[j] >= e - SEMANTIC_IN_S and p[j] >= tau:
+                    cut = " ".join(sents[m][2] for m in range(j + 1, k + 1))
+                    if not _sem_has_mention(cut, sponsors):
+                        ne = B[j]
+        if abs(ns - s) < SEMANTIC_MIN_MOVE_S or abs(ns - s) > maxmove or ns < lo:
+            ns = s
+        if abs(ne - e) < SEMANTIC_MIN_MOVE_S or abs(ne - e) > maxmove or ne > hi:
+            ne = e
+        if ne - ns < max(5.0, min_len):
+            ns, ne = s, e
+        if (ns, ne) != (s, e):
+            log(f"  semantic edge: {s:.1f}-{e:.1f} -> {ns:.1f}-{ne:.1f}")
+        out.append((round(ns, 2), round(ne, 2)) + rest)
+    return out
+
+
 def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
                      own_domains=None, candidates_out=None, own_identity=None,
                      audio_duration=None):
@@ -4137,6 +4364,17 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
             tag="post-grow refine end")
     blocks = _extend_edge_through_leading_gap(sorted(blocks), words, nw)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
+    # Semantic sentence-level edge scan (Experiment 24, flag off by default).
+    if SEMANTIC_EDGE and blocks:
+        try:
+            _sem_blocks = _semantic_edges(sorted(blocks), words, sponsors)
+        except Exception as exc:
+            log(f"  semantic edge: failed ({exc!r}); skipped")
+            _sem_blocks = blocks
+        if _sem_blocks != sorted(blocks):
+            blocks = _sem_blocks
+            if os.environ.get("PAD_SEMANTIC_NOSNAP") != "1":
+                blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
     # Sound-change edge snap / start trim and pod merge (Experiments 17, 20;
     # flags off by default). Run before the bumper anchor and the final floor
     # re-check so the repeat-anchor edges win and the floor covers moved edges.
