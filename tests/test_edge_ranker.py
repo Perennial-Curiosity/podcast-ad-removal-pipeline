@@ -334,3 +334,54 @@ def test_train_inference_feature_parity_including_slots(tmp_path, monkeypatch):
     on, _ = E.rerank_blocks(rec["blocks"], t["words"], ep["audio"], rec["duration"], m, sem_model_dir=str(tmp_path),
                             slots=[tuple(s) for s in ep["slots"]])
     assert [tuple(x[:2]) for x in on] == [tuple(x[:2]) for x in off]
+
+
+def _fake_sem_recs():
+    rng = np.random.default_rng(1)
+    recs, truths, shows = {}, {}, {}
+    for k in range(4):
+        n = 40
+        sents = [(i * 5.0, i * 5.0 + 4.0) for i in range(n)]
+        emb = rng.normal(size=(n, 6)).astype(np.float32)
+        ad = (10, 20)                      # sentences 10..19 are the ad: shift embedding dim 0
+        emb[ad[0]:ad[1], 0] += 3.0
+        recs[f"e{k}"] = dict(blocks=[(50.0, 100.0, "x"), (150.0, 160.0, "fp")], sents=sents, emb=emb, audio="")
+        truths[f"e{k}"] = [(50.0, 100.0)]
+        shows[f"e{k}"] = f"s{k % 2}"
+    return recs, truths, shows
+
+
+def test_train_sem_head_all_data_and_guards():
+    recs, truths, shows = _fake_sem_recs()
+    split = {"heldout": [], "never_train": []}
+    head, rep = H.train_sem_head(recs, truths, shows, split, model_name="fake")
+    assert head["heldout_show"] is None and head["trained_on"] == sorted(recs) and len(head["w"]) == 18
+    assert rep["loso_auc"] > 0.9 and rep["insample_auc"] >= rep["loso_auc"] - 1e-6
+    p = E.sem_probs(recs["e0"]["emb"], head)
+    assert p[10:20].mean() > 0.7 > p[:10].mean() + 0.2
+    # sentences inside the unmatched (false-positive) block are dropped from training
+    y, keep = H.sem_sentence_labels(recs["e0"], truths["e0"])
+    assert not keep[30:32].any() and keep[:30].all() and y.sum() == 10
+    with pytest.raises(H.HeldOutLeak):
+        H.train_sem_head(recs, truths, shows, {"heldout": ["show:s1"], "never_train": []})
+    recs["u286"] = dict(recs["e0"]); truths["u286"] = truths["e0"]; shows["u286"] = "unsubscribe"
+    with pytest.raises(H.HeldOutLeak):
+        H.train_sem_head(recs, truths, shows, split)
+
+
+@pytest.mark.skipif(not HAS_FFMPEG, reason="needs ffmpeg")
+def test_label_tolerance_sweep_option_and_default_unchanged(tmp_path, capsys):
+    eps = [_synth_episode(tmp_path, k, f"show{k % 3}") for k in range(6)]
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({"name": "synth", "episodes": eps}))
+    cache = str(tmp_path / "cache")
+    R.main(["cv", "--spec", str(spec), "--cache", cache, "--scheme", "loso", "--no-vad"])
+    plain = capsys.readouterr().out
+    assert "label tol 0.5s" in plain and "label-tolerance sweep" not in plain
+    R.main(["cv", "--spec", str(spec), "--cache", cache, "--scheme", "loso", "--no-vad", "--tol-sweep", "0.25,0.5,1.0",
+            "--out", str(tmp_path / "r.md")])
+    sweep = capsys.readouterr().out
+    assert all(f"label tol {t}s" in sweep for t in (0.25, 0.5, 1.0)) and "label-tolerance sweep" in sweep
+    assert (tmp_path / "r.md.sweep.md").exists() and (tmp_path / "r.md.tol0.25").exists()
+    sec = sweep.split("label tol 0.5s", 1)[1].split("## ", 1)[0]
+    assert sec.split("- folds:")[0].splitlines()[2:6] == plain.split("label tol 0.5s", 1)[1].split("- folds:")[0].splitlines()[2:6]

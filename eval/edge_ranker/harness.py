@@ -240,9 +240,21 @@ def build_episode(ep, cache_dir, sem_model_dir=None, use_vad=True):
     blocks = load_blocks(ep)
     os.makedirs(cache_dir, exist_ok=True)
     p = os.path.join(cache_dir, _cache_key(ep, blocks))
+    t = None
     if os.path.exists(p):
         with open(p, "rb") as f:
-            return pickle.load(f)
+            rec = pickle.load(f)
+        if rec["emb"] is not None or not sem_model_dir:
+            return rec
+        # cached without sentence embeddings and they are wanted now: add them, keep the tables
+        t = json.load(open(ep["transcript"]))
+        sents = E.sentences([tuple(w[:3]) for w in t["words"]])
+        rec["sents"] = [(a, b) for a, b, _ in sents]
+        rec["emb"] = E.sem_embed([x[2] for x in sents], sem_model_dir)
+        with open(p + ".tmp", "wb") as f:
+            pickle.dump(rec, f)
+        os.replace(p + ".tmp", p)
+        return rec
     t = json.load(open(ep["transcript"]))
     words = [tuple(w[:3]) for w in t["words"]]
     dur = float(t.get("duration") or (words[-1][1] if words else 0.0))
@@ -348,3 +360,55 @@ def finalize(params, margin, tol, req, head, train_ids, split, extra=None):
                              heldout_show=head.get("heldout_show"))
     m["train"] = dict(episodes=sorted(train_ids), split_sha=split_sha(split), **(extra or {}))
     return m
+
+
+# ---------------------------------------------------------------- semantic head
+def sem_sentence_labels(rec, truth):
+    """Per sentence: y = midpoint inside a truth ad; keep = False for sentences inside
+    unmatched (false-positive) baseline blocks, which are probably unlabelled real ads
+    (same rule as Exp 24 train_heads.py)."""
+    _, _, fp = match(rec["blocks"], truth)
+    fpb = [rec["blocks"][k] for k in fp]
+    y, keep = [], []
+    for a, b in rec["sents"]:
+        m = 0.5 * (a + b)
+        yy = int(any(t[0] <= m <= t[1] for t in truth))
+        y.append(yy)
+        keep.append(bool(yy or not any(bb[0] <= m <= bb[1] for bb in fpb)))
+    return np.array(y), np.array(keep)
+
+
+def train_sem_head(recs, truths, shows, split, C=1.0, model_name=None):
+    """One logistic head on [prev, cur, next] sentence embeddings over ALL given
+    episodes (no per-show exclusion). Refuses held-out / never-train / owner episodes.
+    tau = F1-maximising threshold from an inner leave-one-show-out on the same episodes.
+    Returns (head dict, report dict)."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import f1_score, roc_auc_score
+    assert_trainable([dict(id=i, show=shows[i], audio=recs[i].get("audio", "")) for i in recs], split, "sem-head training")
+    X, Y, G, I = [], [], [], []
+    for i, r in recs.items():
+        if r["emb"] is None or not len(r["emb"]):
+            continue
+        y, keep = sem_sentence_labels(r, truths[i])
+        F = E.sem_features(r["emb"])
+        X.append(F[keep]); Y.append(y[keep]); G += [shows[i]] * int(keep.sum()); I += [i] * int(keep.sum())
+    X = np.vstack(X).astype(np.float32); Y = np.concatenate(Y); G = np.array(G)
+    fit = lambda idx: LogisticRegression(C=C, max_iter=2000).fit(X[idx], Y[idx])
+    ps = np.zeros(len(Y))
+    for g in sorted(set(G)):
+        tr, te = np.where(G != g)[0], np.where(G == g)[0]
+        if len(set(Y[tr])) > 1:
+            ps[te] = fit(tr).predict_proba(X[te])[:, 1]
+    grid = np.arange(0.1, 0.91, 0.05)
+    f1s = [f1_score(Y, ps >= t) for t in grid]
+    tau = float(grid[int(np.argmax(f1s))])
+    m = fit(np.arange(len(Y)))
+    insample = float(roc_auc_score(Y, m.predict_proba(X)[:, 1]))
+    head = dict(w=m.coef_[0].tolist(), b=float(m.intercept_[0]), tau=tau, model=model_name, heldout_show=None,
+                C=C, n_train=int(len(Y)), trained_on=sorted(recs), shows=sorted(set(G)),
+                note="all-data head: in-sample for every episode it was trained on")
+    rep = dict(sentences=int(len(Y)), positives=int(Y.sum()), shows=len(set(G)),
+               loso_auc=round(float(roc_auc_score(Y, ps)), 3), insample_auc=round(insample, 3), tau=tau,
+               loso_f1=round(float(max(f1s)), 3))
+    return head, rep

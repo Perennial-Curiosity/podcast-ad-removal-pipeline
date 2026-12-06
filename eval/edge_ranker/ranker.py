@@ -10,6 +10,8 @@
   ranker.py train    --spec S [--spec S2 ...] --cache DIR --split split.json
                      [--model logreg|gbt] [--sem-model DIR --sem-head head.json]
                      [--margin 0.1|inner] --out model.json
+  ranker.py train-sem-head --spec S [--spec S2 ...] --cache DIR --split split.json
+                     --sem-model DIR --out head.json
   ranker.py evaluate --spec S --cache DIR --model model.json --split split.json
                      [--heldout-only] [--sem-model DIR] [--out report.md]
 
@@ -53,6 +55,10 @@ def load_head(path):
 
 def fold_head(args, show):
     """Semantic head that never saw the test show (Exp 24 per-show heads)."""
+    if args.sem_model and getattr(args, "sem_head", None):
+        h = json.load(open(args.sem_head))
+        if h.get("heldout_show") is None:
+            return h    # all-data head: IN-SAMPLE for every fold (reported as such)
     if not (args.sem_model and args.sem_heads):
         return None
     p = os.path.join(args.sem_heads, f"head_{show}.json")
@@ -134,11 +140,35 @@ def cmd_cv(args):
     if dropped:
         print(f"cv: excluding held-out / never-train episodes: {dropped}", file=sys.stderr)
     recs = build_all(eps, args)
-    shows = {e["id"]: e["show"] for e in eps}
-    truths = {e["id"]: [tuple(t) for t in e["truth"]] for e in eps}
     for e in eps:
         recs[e["id"]]["audio"] = e["audio"]
         recs[e["id"]]["slots"] = e.get("slots")
+    tols = [float(x) for x in args.tol_sweep.split(",")] if args.tol_sweep else [args.tol]
+    results = []
+    for tol in tols:
+        a = argparse.Namespace(**dict(vars(args), tol=tol))
+        txt, b, v, new = run_cv(a, spec, eps, recs, split)
+        print(txt)
+        results.append((tol, b, v))
+        if args.out:
+            out = args.out if len(tols) == 1 else f"{args.out}.tol{tol}"
+            open(out, "w").write(txt + "\n")
+            json.dump(dict(base=b, ranker=v, tol=tol, blocks={i: new[i][0] for i in new}), open(out + ".json", "w"))
+    if len(tols) > 1:
+        L = ["", f"## {spec['name']} - label-tolerance sweep ({args.scheme.upper()}, margin {args.margin}, {args.model})", "",
+             "| label tol | found | FP | median | <=1s | <=2s | p90 | A/B |", "|---|---|---|---|---|---|---|---|"]
+        b = results[0][1]
+        L.append(f"| baseline (main) | {b['found']}/{b['labels']} | {b['fp']} | {b['median']} | {b['w1']}% | {b['w2']}% | {b['p90']} | - |")
+        for tol, b, v in results:
+            L.append(f"| {tol}s | {v['found']}/{v['labels']} | {v['fp']} | {v['median']} | {v['w1']}% | {v['w2']}% | {v['p90']} | {H.ab_verdict(b, v)} |")
+        print("\n".join(L))
+        if args.out:
+            open(args.out + ".sweep.md", "w").write("\n".join(L) + "\n")
+
+
+def run_cv(args, spec, eps, recs, split):
+    shows = {e["id"]: e["show"] for e in eps}
+    truths = {e["id"]: [tuple(t) for t in e["truth"]] for e in eps}
     ids = [e["id"] for e in eps]
     folds = ([[i for i in ids if shows[i] == s] for s in sorted(set(shows.values()))]
              if args.scheme == "loso" else [[i] for i in ids])
@@ -169,17 +199,17 @@ def cmd_cv(args):
         vv = {i: new[i] for i in new if shows[i] == s}
         rb, rv = H.metrics(bb), H.metrics(vv)
         per_show.append(f"| {s} | {rb['median']} / {rb['w1']}% | {rv['median']} / {rv['w1']}% |")
+    sem_desc = ("ALL-DATA head (IN-SAMPLE: the head saw every fold's labels)" if args.sem_model and getattr(args, "sem_head", None)
+                else "per-fold (never saw the test show)" if args.sem_heads and args.sem_model else "off")
     extra = ["", f"- scheme {args.scheme}, model {args.model}, margin {args.margin}, tol {args.tol}s, "
-                 f"semantic heads {'per-fold' if args.sem_heads and args.sem_model else 'off'}", "- folds:"] + lines + per_show
+                 f"semantic heads {sem_desc}", "- folds:"] + lines + per_show
     if coefs:
         c = np.mean(coefs, 0)
         top = sorted(zip(E.FEATURES, c), key=lambda x: -abs(x[1]))[:10]
         extra.append("\n- mean standardized LR coefficients (top 10): " + ", ".join(f"{f} {w:+.2f}" for f, w in top))
-    txt, b, v = report(f"{spec['name']} - {args.scheme.upper()} cross-validation", base, new, extra, args.plumbing)
-    print(txt)
-    if args.out:
-        open(args.out, "w").write(txt + "\n")
-        json.dump(dict(base=b, ranker=v, blocks={i: new[i][0] for i in new}), open(args.out + ".json", "w"))
+    txt, b, v = report(f"{spec['name']} - {args.scheme.upper()} cross-validation, label tol {args.tol}s",
+                       base, new, extra, args.plumbing)
+    return txt, b, v, new
 
 
 def cmd_train(args):
@@ -203,6 +233,25 @@ def cmd_train(args):
     json.dump(model, open(args.out, "w"))
     print(f"wrote {args.out}: {model['kind']}, {n} rows, margin {model['margin']}, requires {model['requires']}, "
           f"{os.path.getsize(args.out)} bytes")
+
+
+def cmd_train_sem_head(args):
+    split = H.load_split(args.split)
+    eps = []
+    for sp in args.spec:
+        eps += load_spec(sp)["episodes"]
+    H.assert_trainable(eps, split, "sem-head training")  # hard error, never silently dropped
+    if not args.sem_model:
+        sys.exit("train-sem-head: --sem-model DIR is required")
+    recs = build_all(eps, args)
+    for e in eps:
+        recs[e["id"]]["audio"] = e["audio"]
+    shows = {e["id"]: e["show"] for e in eps}
+    truths = {e["id"]: [tuple(t) for t in e["truth"]] for e in eps}
+    head, rep = H.train_sem_head(recs, truths, shows, split, C=args.C,
+                                 model_name=os.path.basename(args.sem_model.rstrip("/")))
+    json.dump(head, open(args.out, "w"))
+    print(f"wrote {args.out}: {rep}")
 
 
 def cmd_evaluate(args):
@@ -248,9 +297,9 @@ def main(argv=None):
     a.add_argument("--manifest", required=True)
     a.add_argument("--name")
     a.add_argument("--out", required=True)
-    for name in ("build", "cv", "train", "evaluate"):
+    for name in ("build", "cv", "train", "evaluate", "train-sem-head"):
         a = sub.add_parser(name)
-        a.add_argument("--spec", required=True, action="append" if name == "train" else "store")
+        a.add_argument("--spec", required=True, action="append" if name in ("train", "train-sem-head") else "store")
         a.add_argument("--cache", required=True)
         a.add_argument("--sem-model")
         a.add_argument("--no-vad", action="store_true")
@@ -263,7 +312,11 @@ def main(argv=None):
         if name == "cv":
             a.add_argument("--scheme", choices=("loso", "loeo"), default="loso")
             a.add_argument("--sem-heads")
+            a.add_argument("--sem-head", help="single all-data head (in-sample for every fold)")
+            a.add_argument("--tol-sweep", help="comma list of label tolerances, e.g. 0.25,0.5,1.0 (default off; --tol unchanged)")
             a.add_argument("--plumbing", action="store_true", help="label the verdict as plumbing check only")
+        if name == "train-sem-head":
+            a.add_argument("--C", type=float, default=1.0)
         if name == "train":
             a.add_argument("--sem-head")
         if name == "evaluate":
@@ -280,6 +333,8 @@ def main(argv=None):
         cmd_cv(args)
     elif args.cmd == "train":
         cmd_train(args)
+    elif args.cmd == "train-sem-head":
+        cmd_train_sem_head(args)
     elif args.cmd == "evaluate":
         cmd_evaluate(args)
 

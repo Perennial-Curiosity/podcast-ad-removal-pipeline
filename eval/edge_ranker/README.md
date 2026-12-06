@@ -4,6 +4,8 @@ Infrastructure for the learned edge picker. **No model ships with the repo and
 nothing is tuned yet**; the flag is off by default and a missing model file
 makes the stage a no-op.
 
+* `pipeline/signal_common.py` - the one implementation of MP3 restart detection (#17) and semantic
+  sentence scoring (#16), imported by `edge_ranker.py`.
 * `pipeline/edge_ranker.py` - candidates, features, JSON models (numpy inference),
   the decision rule and the pipeline entry point. Shared by the pipeline and this harness,
   so offline numbers equal what the online stage would do (checked on 3 SB episodes).
@@ -53,7 +55,26 @@ Semantic features: add `--sem-model DIR` (model2vec potion-base-8M) and either
 `--sem-heads DIR` (cv; a `head_<show>.json` per show that was trained *without* that
 show, as in Exp 24, checked) or `--sem-head FILE` (train; embedded in the model file).
 Without them the semantic columns are blank and the model does not require them.
+`ranker.py train-sem-head --spec S --cache C --split split.json --sem-model DIR --out head.json` trains one
+head on all trainable episodes (same labels and F1-tau rule as Exp 24; refuses held-out/owner episodes). Use it
+with `train --sem-head`. In `cv`, `--sem-head head.json` applies that all-data head to every fold: **in-sample**,
+reported as such; use `--sem-heads DIR` for honest per-fold heads.
 `--margin inner` picks the margin by inner leave-one-show-out on the training folds only.
+
+## Slot-diff edges in the pipeline
+
+A model trained with slot candidates (`requires` contains `slot`) is deferred out of `detect_ad_blocks` and
+applied in `run_slot_flow` just before the slot merge, with the gated slots (`[(start, end)]` on the episode's
+clock), so inference sees the candidate set it trained on. When no slots exist (static feed, failed B download,
+no gated slots) it is applied after the dynamic step with no slot candidates. Slot-free models still run in
+`detect_ad_blocks`. For training, give `baseline.py` `"align_result": "<work>/align_result.json"` (or `"slots"`)
+per episode: the gated slots are the ones the pipeline passes. `tests/test_edge_ranker.py` checks that the harness
+and the pipeline stage build identical feature matrices.
+
+## Label tolerance
+
+`--tol` (default 0.5 s) is the distance within which a candidate counts as the true edge. `cv --tol-sweep 0.25,0.5,1.0`
+runs the whole cross-validation once per tolerance and adds a summary table; the default is unchanged.
 
 ## Leak guards (hard errors, `HeldOutLeak`)
 
