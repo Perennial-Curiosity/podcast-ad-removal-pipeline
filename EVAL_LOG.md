@@ -2894,3 +2894,114 @@ duplicate/reverb or duplicate/url votes that no longer pass the evidence gate
 "shell"). Remaining diffs are small edge moves where a `code-` CTA now
 contributes a vote. This is not a request to default the flags on; it is the
 score of the ported behaviour for Muse's review.
+
+## Experiment 24 — sentence-level semantic edge scan (`PAD_SEMANTIC_EDGE`, default off), 2026-12-05
+
+Top item of the ranked boundary-methods list (Drive root doc "AdChisel – Novel Ad
+Boundary Detection Methods (Ranked)"). Branch `grok/semantic-edge` off main
+`a9289be`. Scripts and raw tables: `eval/exp24/`.
+
+### Step 0 — diagnostic (before writing any detector code)
+
+Share of true edges with a candidate of each type within 1 s (chance rate at a
+random time in brackets):
+
+| set | edges | sentence break | gap ≥0.3 s | gap ≥0.5 s | gap ≥0.8 s | silence | change-point | MP3 restart |
+|---|---|---|---|---|---|---|---|---|
+| SB all-24 | 204 | 63% (38%) | 60% (35%) | 44% (18%) | 21% (5%) | 50% (18%) | 24% (9%) | 20% (2%) |
+| stable-5 | 46 | 67% (33%) | 72% (34%) | 57% (20%) | 35% (6%) | 57% (20%) | 17% (9%) | 0% (0%) |
+| owner inserted | 12 | 83% (63%) | 100% (38%) | 83% (21%) | 67% (9%) | 92% (23%) | 33% (8%) | 58% (2%) |
+| owner host-read | 20 | 65% (63%) | 60% (38%) | 35% (21%) | 15% (9%) | 15% (23%) | 0% (8%) | 0% (2%) |
+
+- Host-read edges have almost no acoustic signature (silence 15% vs 23% chance,
+  change-point 0%); only lexical cues (sentence break / small gap) are present.
+- Main's matched-edge errors are large, not sub-second: SB 26% ≤1 s, 8% 1–2 s,
+  11% 2–5 s, 23% 5–20 s, 32% >20 s; owner 28 / 14 / 14 / 28 / 17%. Direction is
+  mixed (SB 57 over-extended, median 16.2 s; 53 under-extended, median 18.6 s).
+- Ceiling: a perfect sentence-level scan (truth within the scan window, ≤20 s move,
+  sentence break or ≥0.3 s gap within 1 s of truth) would lift within-1 s on
+  matched edges from 25.7% → 44.6% (SB) and 27.6% → 51.7% (owner). Realistic
+  ceiling exists, so step 1 went ahead.
+- MP3 encoder-restart frames (main_data_begin = 0 after a frame with mdb ≥ 100)
+  hit 7/12 owner inserted edges (58%, chance 2%) and 0/20 host-read edges. In SB
+  they are show-specific: Huberman 35/64 edges at 6.6 restarts/h; Modern Wisdom
+  137 restarts/h (useless); Security Now, Lex, 99pi, Acquired ~0. Of 47 SB+owner
+  edges with a restart within 1 s, main already has 21 within 1 s; most of the
+  rest need >20 s moves. Owner edges main misses with a restart ≤1 s and a move
+  ≤21 s: u286 2382.7 (main −11.3 s), u287 1543.0 (−20.2 s), u287 2623.2 (−20.2 s);
+  three more inserted edges main does not find at all have a restart within 0.15 s.
+
+### Step 1 — implementation (flag off by default)
+
+`PAD_SEMANTIC_EDGE=1` runs after the final `_snap_block_edges`, before the
+sound-change / pod-merge stages. Sentences split on .?!, a ≥1 s gap or 40 words.
+Features = [prev, cur, next] sentence embeddings; logistic head (`PAD_SEMANTIC_HEAD`)
+gives P(ad) per sentence with its stored tau. Start edge: if the edge sentence is
+ad-like, extend outward through contiguous ad-like sentences (≤45 s); otherwise move
+inward to the first run of two ad-like sentences (≤30 s), never past a sponsor
+mention. End edge symmetric. Min move 0.5 s, max `PAD_SEMANTIC_MAXMOVE` (20 s); never
+crosses a neighbouring block (0.5 s margin) or shrinks a block below max(5 s, ½ its
+length); then `_snap_block_edges` (unless `PAD_SEMANTIC_NOSNAP=1`).
+`PAD_SEMANTIC_MODEL` = model dir (model2vec static or ONNX MiniLM).
+
+Models (CPU, 1 thread; 140-min Huberman episode, 24,805 words → 1,597 sentences):
+
+| model | disk | dims | load | embed whole episode | port note |
+|---|---|---|---|---|---|
+| potion-base-8M (model2vec, MIT) | 30 MB fp32 (~7.5 MB int8) | 256 | 0.23 s | 0.05 s | tokenize + mean of rows; trivial Kotlin port |
+| all-MiniLM-L6-v2 int8 ONNX | 23 MB | 384 | 0.25 s | 19.2 s (box loaded with 4 jobs) | needs onnxruntime-mobile |
+
+Heads: leave-one-show-out logistic regression (C = 1) on the SB episodes; label =
+sentence midpoint inside an SB label; sentences inside unmatched main blocks dropped
+(likely unlabeled inserted ads); tau by inner leave-one-show-out sentence F1 on the
+training shows only. Each SB episode is scored with the head that never saw its
+show; owner (Unsubscribe 286/287) uses `head_unsubscribe` (never trained on
+Unsubscribe; nothing tuned on owner). Pooled held-out sentence AUC: potion 0.775
+(per show 0.66–0.88), MiniLM 0.743.
+
+Tests: `tests/test_semantic_edge.py` (10); full suite 139 passed (main 129).
+Flag-off identity: SB all-24 JSON byte-identical to main 24/24, logs identical except
+timestamps; owner flag-off identical to main.
+
+### A/B (planned config = potion head, `sem_p8`) and variants
+
+| set | config | found | FP | median | ≤1 s | ≤2 s | p90 |
+|---|---|---|---|---|---|---|---|
+| SB all-24 | main | 74/102 | 28 | 6.7 | 24.3% | 33.8% | 44.1 |
+| | **sem_p8 (planned)** | 75/102 | 27 | 7.2 | 18.7% | 27.3% | 45.3 |
+| | sem_ml (MiniLM) | 74/102 | 28 | 6.7 | 22.3% | 32.4% | 56.9 |
+| | sem_p8out (outward-only, post-hoc) | 75/102 | 27 | 8.2 | 19.3% | 27.3% | 45.3 |
+| stable-5 | main | 17/23 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| | **sem_p8** | 17/23 | 6 | 4.8 | 17.6% | 26.5% | 32.6 |
+| | sem_ml | 17/23 | 6 | 5.4 | 14.7% | 23.5% | 32.6 |
+| | sem_p8out | 17/23 | 6 | 4.8 | 17.6% | 26.5% | 32.6 |
+| owner | main | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.7 |
+| | **sem_p8** | 15/17 | 5 | 8.1 | 20.0% | 26.7% | 20.7 |
+| | sem_ml | 15/17 | 5 | 5.96 | 16.7% | 26.7% | 20.7 |
+| | sem_p8out | 15/17 | 5 | 4.07 | 30.0% | 40.0% | 20.7 |
+
+SB diagnostics (moved edges / closer / farther / lost ≤1 s / gained ≤1 s; shared-label
+median, ≤1 s; paired episode bootstrap 95% CI of Δmedian, Δ≤1 s pp):
+- sem_p8: 42 / 16 / 26 / 10 / 3; shared 74 labels 6.7, 25.7% → 7.1, 20.9%; CI (0.0, 4.95) s, (−10.1, 0.0) pp.
+- sem_ml: 37 / 16 / 21 / 5 / 1; shared 72 labels 5.75, 26.4% → 6.7, 23.6%; CI (−2.85, 2.7) s, (−5.4, 1.5) pp.
+- sem_p8out: 29 / 10 / 19 / 9 / 2; shared 74 labels 6.7, 25.7% → 7.6, 20.9%; CI (0.1, 5.4) s, (−9.7, 0.0) pp.
+- stable-5 sem_p8: 4 moved, all closer, +2 within 1 s (CI of Δ≤1 s 0 to +18 pp).
+
+Owner: inward moves are the main damage (e.g. inserted-ad start 1379.5 → 1392.9 with
+truth 1379.9; host-read start 4013 → 4029.8 with truth 4011.8). Outward-only removes
+most of it (median 4.07, ≤1 s holds at 30%) but still does not improve on main.
+
+### Verdict
+
+**FAIL** for the planned configuration (SB median 6.7 → 7.2 s, ≤1 s 24.3 → 18.7%;
+owner median 3.59 → 8.1 s, ≤1 s 30 → 20%). The MiniLM and outward-only runs are
+post-hoc diagnostics and also fail (no variant improves median and ≤1 s on SB or
+owner). Only stable-5 improves, on 4 moved edges. The sentence classifier is too
+coarse (held-out F1 ≈ 0.3) to place edges: it moves more edges farther than closer.
+Flag stays off; code kept dormant on the draft PR. Not tuning a margin/confidence
+gate on these same sets; any further version (gated moves, learned edge picker that
+uses the P(ad) curve as one feature) should be tested on Nathan's held-out episodes.
+
+Next candidate from step 0: an MP3 restart-frame snap (own flag), only in episodes
+with sparse restarts (≲15/h), only for edges with a restart in a window around the
+detected edge, scored on the held-out set.
