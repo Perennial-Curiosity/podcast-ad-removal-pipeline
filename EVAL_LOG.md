@@ -2894,3 +2894,150 @@ duplicate/reverb or duplicate/url votes that no longer pass the evidence gate
 "shell"). Remaining diffs are small edge moves where a `code-` CTA now
 contributes a vote. This is not a request to default the flags on; it is the
 score of the ported behaviour for Muse's review.
+
+## Experiment 25 — MP3 splice snap (`PAD_MP3_SPLICE_SNAP`, default off), 2026-12-05
+
+Follow-up to the Exp 24 step-0 finding that MP3 encoder-restart frames sit within
+1 s of 58% of owner inserted-ad edges and 35/64 Huberman SB edges (chance ≈ 2%).
+Nathan approved building the switch. Branch `grok/mp3-splice-snap` off main
+`a9289be`. Eval scripts and tables: `eval/exp25/`.
+
+### What it does
+
+A separately encoded MP3 piece starts with an empty bit reservoir, so the first
+frame after a splice has `main_data_begin == 0` right after a frame whose
+`main_data_begin` was large (≥ 100 bytes). `_mp3_restart_times` walks frame headers
+byte by byte (no decode; ID3v2 skipped; a header only counts if the next frame also
+syncs; restarts closer than 1 s count once). Not an MP3, unreadable, fewer than 100
+frames or > 5% unparsable bytes → empty list → the stage is a no-op. A 2.5 h
+episode scans in about 0.7 s in Python; it is ~60 lines and ports directly to
+Kotlin/C++.
+
+`_mp3_splice_snap_edges` runs after the last `_snap_block_edges` in
+`detect_ad_blocks` (before the sound-change / pod-merge stages, all off by default),
+and the edge is not re-snapped to a word gap afterwards (the restart is the splice).
+
+- **Bracket rule** (the evidence of an inserted or spliced segment): consecutive
+  restarts `(ra, rb)` 10–300 s apart whose span overlaps the block with IoU ≥ 0.5
+  give the block their edges.
+- **Guards:** only files with ≤ 15 restarts/hour; per-edge move between 1 s and
+  120 s; never crosses a neighbouring block (0.5 s margin); never leaves a block
+  shorter than 5 s.
+- **Single-edge rule** (`PAD_MP3_SPLICE_SINGLE_W`, default 0 = off): an edge with
+  no bracket snaps to the nearest restart within W s.
+- Env tunables (read at call time): `PAD_MP3_SPLICE_MAX_PER_H` (15),
+  `PAD_MP3_SPLICE_IOU` (0.5), `PAD_MP3_SPLICE_SEG_MIN` / `_SEG_MAX` (10 / 300),
+  `PAD_MP3_SPLICE_MAXMOVE` (120), `PAD_MP3_SPLICE_MINMOVE` (1.0),
+  `PAD_MP3_SPLICE_SINGLE_W` (0).
+
+### What was tuned on what
+
+- Defaults were picked on **SponsorBlock all-24 only** with an offline simulation on
+  main's output blocks (`eval/exp25/sim_sb.py`, `sim2.py`, `sim3.py`). This is
+  in-sample for the SB numbers below.
+  - Naive "snap every edge to the nearest restart within W" hurt at every W and gate
+    (SB moved edges mostly got farther), so it was dropped as the primary rule.
+  - The bracket rule helped; IoU 0.5 was best of 0.3/0.5/0.6/0.7.
+  - Min move 1 s: Huberman restarts sit 0.3–1 s outside SponsorBlock's speech-level
+    edges (the splice includes the pause), so sub-second moves only traded one good
+    edge for another.
+  - Gate 15/h: Modern Wisdom (25–345/h) and the SB Unsubscribe episode (71/h) got
+    worse without it; Huberman (5–10/h), Security Now (0.7–2.3/h) and Vergecast
+    (10–18/h) are the files with sparse restarts.
+- **Owner 286/287 were not used for any choice.** Their restart density is 33/h and
+  47/h, so with the SB-chosen gate the switch is a no-op on owner (stated before the
+  run). The no-gate run below is a diagnostic only.
+- The planned configuration was fixed before the A/B run: bracket rule, defaults
+  above, single-edge rule off.
+
+### Checks
+
+- 12 new unit tests (`tests/test_mp3_splice_snap.py`: synthetic MPEG-1 and MPEG-2
+  streams, ID3, clustering, non-MP3 / missing file no-op, bracket, IoU / segment
+  limits, min move, density gate, neighbour guard, single-edge mode, end to end).
+  Full suite 141 passed (main 129).
+- `_mp3_restart_times` matches the Exp 24 step-0 scanner exactly on the cached SB
+  episodes checked.
+- Flag off: SB all-24 JSON byte-identical to main 24/24, logs identical except
+  timestamps; owner output identical to main.
+
+### A/B
+
+| set | config | found | FP | median | ≤1 s | ≤2 s | p90 |
+|---|---|---|---|---|---|---|---|
+| SB all-24 | main | 74/102 | 28 | 6.7 | 24.3% | 33.8% | 44.1 |
+| | **mp3 (planned)** | 74/102 | 28 | 4.8 | 29.1% | 39.9% | 39.1 |
+| | mp3_single (W 30 s) | 75/102 | 27 | 4.4 | 28.7% | 38.7% | 43.5 |
+| | mp3_nogate (diagnostic, gate off) | 73/102 | 29 | 5.0 | 29.5% | 39.7% | 43.5 |
+| stable-5 | main | 17/23 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| | **mp3** | 17/23 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| | mp3_single | 17/23 | 6 | 4.4 | 8.8% | 17.6% | 30.8 |
+| | mp3_nogate | 17/23 | 6 | 5.2 | 11.8% | 20.6% | 32.6 |
+| owner | main | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.7 |
+| | **mp3** | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.7 |
+| | mp3_single | 15/17 | 5 | 3.59 | 30.0% | 43.3% | 20.7 |
+| | mp3_nogate | 15/17 | 5 | 5.63 | 30.0% | 36.7% | 27.0 |
+
+SB diagnostics (moved / closer / farther / lost ≤1 s / gained ≤1 s; shared-label
+median and ≤1 s; paired episode bootstrap 95% CI for Δmedian and Δ≤1 s):
+- mp3: 12 / 10 / 2 / 0 / 8; 74 shared labels 6.7 s, 25.7% → 4.8 s, 31.1%;
+  CI (−6.1, −0.2) s and (+1.9, +9.7) pp.
+- mp3_single: 22 / 15 / 7 / 1 / 9; 74 shared 6.7, 25.7% → 3.9, 31.1%;
+  CI (−7.25, −0.3) s, (+0.6, +10.1) pp.
+- mp3_nogate: 17 / 10 / 7 / 0 / 8; shared 73 labels 6.3, 26.0% → 5.05, 31.5%; CI (−6.15, 0.0) s, (+2.2, +10.2) pp. Recall 74 → 73 (Modern Wisdom lost one label, FP 28 → 29, +3.6%).
+
+Per show (SB all-24, found, FP, median, ≤1 s):
+
+| show | main | mp3 | mp3_single |
+|---|---|---|---|
+| huberman (8 ep) | 25/32, 8, 0.6 s, 58% | 25/32, 8, 0.5 s, 74% | 25/32, 8, 0.5 s, 76% |
+| security (5) | 21/26, 7, 10.8 s, 2% | unchanged | 22/26, 6, 9.2 s, 0% |
+| modern (4) | 13/16, 3, 17.4 s, 4% | unchanged | unchanged (nogate: 12/16, 4 FP, 15.2 s) |
+| unsubscribe SB ep (1) | 4/5, 3, 4.8 s, 12% | unchanged | unchanged (nogate: median 19.1 s) |
+| vergecast (3) | 4/12, 3, 33.8 s, 12% | 4/12, 3, 36.3 s, 12% | 4/12, 3, 36.3 s, 12% |
+| 99pi, acquired, lex | — | unchanged | unchanged |
+
+Owner no-gate diagnostic (the default gate skips both owner episodes: 33/h and
+47/h restarts, so planned-config owner output equals main by construction).
+Eight matched edges moved, 3 closer, 5 farther (per-edge errors, s):
+- Inserted slots, helped: 286@1379.9 end +16.6 → +7.9; 286@2382.7 start −11.3 → −0.9
+  and end +11.0 → +7.4. 286@1379.9 start got worse (−0.4 → +4.8).
+- Host-read blocks pulled onto unrelated segments, hurt: 286@1966.8 end −1.5 → −39.6
+  and start −6.9 → −15.0; 286@4011.8 start +1.2 → −74.1 (end +3.3 → +10.1).
+- Result: all-17 median 3.59 → 5.63 s, ≤1 s 30.0 → 30.0%, ≤2 s 43.3 → 36.7%, p90 20.7 → 27.0;
+  inserted-7 median 11.2 → 6.1 s, host-read-10 median 3.0 → 5.3 s. Fails the A/B rule on
+  owner. u287's inserted slots were not fixed (no bracketing segment at IoU ≥ 0.5).
+
+Should the gate be per-region instead of per-episode? Descriptive look only (no
+threshold chosen on owner): owner restarts are spread evenly across the whole file
+(5.5 per 10 min median in 286, 7.5 in 287; range 1–13 per bin), not clustered at the
+ad slots, so a local-density gate would be as dense as the episode-level one and
+would also skip them. On SB a local gate (restarts within ±150 s of the block, as a
+rate) behaves like the episode gate (threshold 30/h: 5.05 s, 29.7% vs 4.8 s,
+30.4% for the episode gate on the SB simulation; `eval/exp25/sim4.py`), so it adds
+nothing there either. What the owner failures share is not density but weak
+evidence: the "segment" is one of many regular restarts and any of them can reach
+IoU 0.5 with a long host-read block. A better gate is on the *regularity of the
+restart process* rather than its count: if restart spacing is near-periodic (a
+chunked-encode or CDN artifact) it is not a splice signal. Not implemented; it
+should be designed on the held-out episodes, not on owner. Shrinking the max move
+does not rescue it: on SB, max move 30 s or 10 s without the gate loses the gains
+(median 6.3 / 6.7 s), because the useful moves are the 1–2 s ones and the harmful
+ones are 15–75 s only on owner.
+
+### Verdict
+
+**PASS** on the A/B rule for the planned configuration (gate on): SB all-24 median
+6.7 → 4.8 s and ≤1 s 24.3 → 29.1% (bootstrap CIs exclude zero), recall and false
+blocks unchanged; stable-5 and owner identical to main (hold). Caveats, which keep
+this a draft:
+
+1. **In-sample.** The defaults were picked on the same SB set.
+2. **One show.** Every SB gain comes from Huberman (8 edges moved onto the splice,
+   all 8 newly within 1 s); Vergecast got 2 edges slightly worse; owner is gated out.
+3. It can only help shows whose files carry sparse splice restarts.
+
+`mp3_nogate` fails on owner (median 3.59 → 5.63 s, ≤2 s down), so the gate is
+required; `mp3_single` fails (stable-5 ≤1 s 11.8 → 8.8%) and stays off. Recommendation: keep
+the flag off on main until it is checked on Nathan's held-out episodes, and record
+restart density per show in production logs to learn which feeds it applies to.
