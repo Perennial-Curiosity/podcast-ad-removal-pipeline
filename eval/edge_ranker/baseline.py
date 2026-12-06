@@ -4,7 +4,9 @@
     baseline.py episodes.json --out-dir DIR [--pipeline pipeline/run_pipeline.py]
 
 episodes.json: {"<id>": {"audio": "...mp3", "show": "...", "description": "<show
-notes html/text>" (optional), "transcript": "transcript.json" (optional)}}.
+notes html/text>" (optional), "transcript": "transcript.json" (optional),
+"slots": [[s, e], ...] (optional) or "align_result": "<work>/align_result.json"
+(optional; its gated slots are used, the same ones the pipeline passes the ranker)}}.
 Runs detect_ad_blocks exactly like the SponsorBlock driver (sponsors from the
 description + Patreon, silences min_dur 0.8, ID3 chapters when readable) with
 all flags at their defaults and PAD_EDGE_RANKER forced off, and writes
@@ -64,6 +66,10 @@ def main(argv=None):
         json.dump({"episode": i, "duration": t["duration"],
                    "blocks": [[float(b[0]), float(b[1]), b[2]] for b in blocks]}, open(out, "w"))
         open(os.path.join(a.out_dir, f"{i}.log"), "w").write(buf.getvalue())
+        slots = m.get("slots")
+        if not slots and m.get("align_result"):
+            slots = [[g["start"], g["end"]] for g in json.load(open(m["align_result"])).get("gated", [])]
+        m = dict(m, slots=slots)
         man[i] = dict(audio=m["audio"], show=m["show"], transcript=tr, blocks=out,
                       **({"slots": m["slots"]} if m.get("slots") else {}))
         print(i, len(blocks), "blocks", flush=True)

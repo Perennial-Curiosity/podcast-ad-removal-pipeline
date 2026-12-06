@@ -242,9 +242,9 @@ def test_missing_inputs_make_the_stage_a_noop():
     b = [(10.0, 70.0, "x")]
     out, info = E.rerank_blocks(b, W, None, 100.0, m, sem_model_dir=None)
     assert out == b and "semantic" in info["skipped"]
-    m["requires"] = ["slot"]
+    m["requires"] = ["slot"]            # slots are optional inputs: no slots = no slot candidates, no skip
     out, info = E.rerank_blocks(b, W, None, 100.0, m)
-    assert out == b and "slot" in info["skipped"]
+    assert "skipped" not in info
 
 
 def test_shared_signal_module_is_the_single_implementation():
@@ -258,3 +258,79 @@ def test_shared_signal_module_is_the_single_implementation():
     assert F.shape == (3, 6) and list(F[1]) == [0, 1, 2, 3, 4, 5] and list(F[0][:2]) == [0, 0] and list(F[2][4:]) == [0, 0]
     head = {"w": [0.0] * 6, "b": 0.0}
     assert np.allclose(SC.sem_probs_from_embeddings(Em, head), 0.5) and len(SC.sem_probs_from_embeddings(Em[:0], head)) == 0
+
+
+def _slot_model(requires, margin=0.1):
+    n = len(E.FEATURES)
+    coef = [0.0] * n
+    coef[E.FI["t_slot"]] = 5.0
+    return {"version": E.VERSION, "features": E.FEATURES, "kind": "logreg", "requires": requires, "margin": margin,
+            "mean": [0.0] * n, "std": [1.0] * n, "coef": coef, "intercept": -2.0}
+
+
+def test_pipeline_stage_phases_and_slot_deferral(tmp_path, monkeypatch):
+    import run_pipeline as rp
+    blocks = [(6.0, 19.0, "cta:x")]
+    slots = [(4.7, 19.0)]            # start edge candidate at 4.7 s
+    for requires, expect in ((["slot"], {"detect": False, "slots": True, "final": False}),
+                             ([], {"detect": True, "slots": False, "final": False})):
+        p = tmp_path / ("m_%d.json" % len(requires))
+        p.write_text(json.dumps(_slot_model(requires)))
+        monkeypatch.setenv("PAD_EDGE_RANKER_MODEL", str(p))
+        for phase, moved in expect.items():
+            out = rp._edge_ranker_blocks(blocks, W, None, 60.0, slots=slots if phase == "slots" else None, phase=phase)
+            got = out != blocks
+            if not requires and phase == "detect":
+                assert not got          # no slots at detect time: slot-free model cannot see them -> keeps
+            else:
+                assert got == moved, (requires, phase, out)
+    # slot-using model, final phase (no slots found): applied without slots, nothing to move to
+    p = tmp_path / "m_1.json"
+    monkeypatch.setenv("PAD_EDGE_RANKER_MODEL", str(p))
+    assert rp._edge_ranker_blocks(blocks, W, None, 60.0, slots=None, phase="final") == blocks
+
+
+def test_dynamic_wrapper_runs_ranker_only_when_flagged_and_not_merged(monkeypatch):
+    import run_pipeline as rp
+    calls = []
+    monkeypatch.setattr(rp, "_edge_ranker_blocks", lambda *a, **k: calls.append(k.get("phase")) or a[0])
+    for status in ("slots", "no_slots", "static"):
+        monkeypatch.setattr(rp, "_run_dynamic_for_episode_inner",
+                            lambda *a, _s=status: {"dynamic_status": _s, "blocks": a[-1], "sources": []})
+        for flag, rank in ((False, True), (True, False), (True, True)):
+            monkeypatch.setattr(rp, "EDGE_RANKER", flag)
+            calls.clear()
+            r = rp._run_dynamic_for_episode(None, None, None, None, None, [], 10.0, [], [], [], [], [(1, 2, "x")], rank=rank)
+            assert r["blocks"] == [(1, 2, "x")]
+            assert calls == (["final"] if (flag and rank and status != "slots") else []), (status, flag, rank, calls)
+
+
+def test_train_inference_feature_parity_including_slots(tmp_path, monkeypatch):
+    """The harness (build_episode + set_head) and the pipeline stage (tables_for_episode)
+    must produce identical feature matrices for the same episode, slots and head."""
+    if not HAS_FFMPEG:
+        pytest.skip("needs ffmpeg")
+    ep = _synth_episode(tmp_path, 0, "s")
+    ep["slots"] = [[20.5, 44.5], [50.0, 55.0]]
+    fake = lambda texts, d: np.cos(np.arange(len(texts) * 4, dtype=np.float32).reshape(len(texts), 4))
+    monkeypatch.setattr(E, "sem_embed", fake)
+    head = {"w": [0.3, -0.2, 0.5, 0.1] * 3, "b": 0.05, "model": "fake"}
+    rec = H.build_episode(ep, str(tmp_path / "c"), sem_model_dir="/fake")
+    H.set_head(rec, head)
+    t = json.load(open(ep["transcript"]))
+    _, tabs = E.tables_for_episode([tuple(w[:3]) for w in t["words"]], rec["duration"], ep["audio"], rec["blocks"],
+                                   slots=[tuple(s) for s in ep["slots"]], sem_model_dir="/fake", head=head)
+    assert len(tabs) == len(rec["tables"]) > 0
+    saw_slot = saw_sem = False
+    for a, b in zip(rec["tables"], tabs):
+        assert (a["block"], a["side"], a["cands"], a["types"]) == (b["block"], b["side"], b["cands"], b["types"])
+        assert np.array_equal(a["X"], b["X"])
+        saw_slot |= bool(a["X"][:, E.FI["t_slot"]].any())
+        saw_sem |= bool(a["X"][:, E.FI["sem_avail"]].any())
+    assert saw_slot and saw_sem
+    # a model that uses them gets the same decisions offline and through rerank_blocks
+    m = dict(_slot_model(["slot", "sem"]), sem_head=head)
+    off, _ = H.apply_model(m, rec)
+    on, _ = E.rerank_blocks(rec["blocks"], t["words"], ep["audio"], rec["duration"], m, sem_model_dir=str(tmp_path),
+                            slots=[tuple(s) for s in ep["slots"]])
+    assert [tuple(x[:2]) for x in on] == [tuple(x[:2]) for x in off]

@@ -537,6 +537,12 @@ def predict(model, X):
     return 1.0 / (1.0 + np.exp(-z))
 
 
+def model_uses_slots(model):
+    """True when the model was trained with slot-diff candidates; the
+    pipeline then applies it after the slot flow (see _edge_ranker_blocks)."""
+    return "slot" in set(model.get("requires", []))
+
+
 def model_requires(model):
     req = set(model.get("requires", []))
     return req
@@ -572,9 +578,22 @@ def apply_choices(blocks, tables, choices, duration, min_len=15.0, max_len=720.0
     return [tuple(b) for b in blocks], moves
 
 
+def tables_for_episode(words, duration, mp3_path, blocks, slots=None, sem_model_dir=None,
+                       head=None, use_vad=True):
+    """Episode + candidate/feature tables exactly as the pipeline stage computes them.
+    Returns (episode, tables); `blocks` must be sorted."""
+    ep = Episode(words, duration, restarts=episode_restarts(mp3_path), slots=slots)
+    if head is not None and sem_model_dir:
+        sents = sentences(ep.words)
+        ep.set_sentences(sents, sem_embed([t for _, _, t in sents], sem_model_dir))
+        ep.set_head(head)
+    return ep, episode_tables(ep, blocks, mp3_path, use_vad=use_vad)
+
+
 def rerank_blocks(blocks, words, mp3_path=None, duration=None, model=None,
                   sem_model_dir=None, slots=None, min_len=15.0, max_len=720.0):
-    """Pipeline entry point. Returns (blocks, info)."""
+    """Pipeline entry point. Returns (blocks, info). `slots` = gated dynamic
+    slots [(start, end)] on this episode's clock, or None."""
     info = {"moves": []}
     req = model_requires(model)
     if "sem" in req and not (sem_model_dir and os.path.isdir(sem_model_dir) and model.get("sem_head")):
@@ -583,17 +602,12 @@ def rerank_blocks(blocks, words, mp3_path=None, duration=None, model=None,
     if "vad" in req and not vad_available():
         info["skipped"] = "model needs Silero VAD (faster-whisper) which is unavailable"
         return blocks, info
-    if "slot" in req and not slots:
-        info["skipped"] = "model needs slot-diff edges, none given"
-        return blocks, info
-    ep = Episode(words, duration or (max(w[1] for w in words) if words else 0.0),
-                 restarts=episode_restarts(mp3_path), slots=slots)
-    if "sem" in req:
-        sents = sentences(ep.words)
-        ep.set_sentences(sents, sem_embed([t for _, _, t in sents], sem_model_dir))
-        ep.set_head(model["sem_head"])
     blocks = sorted(tuple(b) for b in blocks)
-    tables = episode_tables(ep, blocks, mp3_path, use_vad="vad" in req)
+    dur = duration or (max(w[1] for w in words) if words else 0.0)
+    ep, tables = tables_for_episode(words, dur, mp3_path, blocks, slots=slots,
+                                    sem_model_dir=sem_model_dir if "sem" in req else None,
+                                    head=model["sem_head"] if "sem" in req else None,
+                                    use_vad="vad" in req)
     choices = [decide(model, tb["X"])[0] for tb in tables]
     out, moves = apply_choices(blocks, tables, choices, ep.duration, min_len, max_len)
     info["moves"] = moves
