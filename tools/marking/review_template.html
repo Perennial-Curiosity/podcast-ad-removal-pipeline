@@ -1,0 +1,353 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Ad marking review</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#14161a;--panel:#1d2026;--line:#323843;--tx:#e6e8ec;--dim:#8d95a3;--acc:#4da3ff;--ok:#3ecf8e;--warn:#f5a524;--bad:#f0616d;--edge:#ffd166}
+*{box-sizing:border-box}body{margin:0;overflow-x:hidden;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,Segoe UI,Roboto,sans-serif}
+header{padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line);display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+header h1{font-size:16px;margin:0}.dim{color:var(--dim)}.small{font-size:12px}
+button,select,input[type=text],input[type=number]{background:#262b33;color:var(--tx);border:1px solid var(--line);border-radius:5px;padding:5px 9px;font:inherit}
+button{cursor:pointer}button:hover{border-color:var(--acc)}button.pri{background:#1d4f8a;border-color:var(--acc)}button.on{border-color:var(--ok);color:var(--ok)}
+.banner{background:#3b2f12;color:#ffd98a;padding:6px 14px;font-size:13px}
+main{display:grid;grid-template-columns:300px minmax(0,1fr);gap:10px;padding:10px}
+#list{background:var(--panel);border:1px solid var(--line);border-radius:6px;max-height:calc(100vh - 250px);overflow:auto}
+.card{padding:7px 10px;border-bottom:1px solid var(--line);cursor:pointer}.card:hover{background:#252a33}.card.sel{background:#22364f}
+.card .t{font-variant-numeric:tabular-nums}.st-accepted{border-left:4px solid var(--ok)}.st-rejected{border-left:4px solid var(--bad);opacity:.55}.st-pending{border-left:4px solid var(--warn)}.st-added{border-left:4px solid var(--acc)}
+#panel{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:10px 12px;min-width:0}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0}
+canvas{width:100%;display:block;background:#0f1114;border:1px solid var(--line);border-radius:4px;cursor:crosshair}
+#timeline{height:46px;margin:0 10px}
+#tx{background:#0f1114;border:1px solid var(--line);border-radius:4px;padding:8px;max-height:150px;overflow:auto;line-height:1.7}
+#tx span.w{cursor:pointer;padding:0 1px;border-radius:3px}#tx span.w:hover{background:#334}#tx span.in{color:#ffe9a8}#tx .mk{color:var(--edge);font-weight:700}
+.chip{display:inline-block;margin:2px 4px 2px 0;padding:2px 8px;border-radius:12px;border:1px solid var(--line);cursor:pointer;font-size:13px;font-variant-numeric:tabular-nums}
+.chip:hover{border-color:var(--acc)}.chip.cur{border-color:var(--edge)}
+.t-S{background:#16304f}.t-P{background:#4a3410}.t-Z{background:#3a1f4d}.t-R{background:#5a1f26}.t-C{background:#14402c}
+.seg{display:inline-flex}.seg button{border-radius:0;margin-left:-1px}.seg button.on{background:#1b3d2e}
+kbd{background:#2b313b;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 5px;font-size:12px}
+#help{display:none;position:fixed;inset:5% 8%;background:#101216;border:1px solid var(--acc);border-radius:8px;padding:16px 22px;overflow:auto;z-index:9}
+#help table td{padding:2px 14px 2px 0;vertical-align:top}
+.edgebig{font-size:26px;font-variant-numeric:tabular-nums;color:var(--edge);font-weight:600}
+.unc{color:var(--warn)}
+</style></head><body>
+<div class="banner">The ad blocks and edges shown are <b>suggestions from the current detector</b>, not truth. Listen and decide: the edge only counts once <b>you</b> confirm it (Enter), nudge it, or click the waveform / a word. Use “Hide suggestion” to stop the dashed marker from steering you.</div>
+<header>
+ <h1 id="title">…</h1><span class="dim small" id="metaline"></span>
+ <span id="progress"></span>
+ <span style="flex:1"></span>
+ <label class="small"><input type="checkbox" id="hideSugg"> Hide suggestion</label>
+ <button id="btnAdd" title="New ad starting at the focus point">+ Add missed ad</button>
+ <button id="btnUndo">Undo (U)</button>
+ <button id="btnExport" class="pri">Export JSON (E)</button>
+ <button id="btnLoad">Load saved…</button><input type="file" id="fileLoad" accept=".json" style="display:none">
+ <button id="btnHelp">Keys (?)</button>
+</header>
+<canvas id="timeline" width="1600" height="46"></canvas>
+<main>
+ <div id="list"></div>
+ <div id="panel">
+  <div class="row"><b id="adHead"></b><span class="dim small" id="adWhy"></span></div>
+  <div class="row">
+   <div class="seg"><button id="sideStart">Start edge</button><button id="sideEnd">End edge</button></div>
+   <span class="edgebig" id="edgeTime">0.00</span>
+   <input type="number" id="edgeInput" step="0.01" style="width:110px">
+   <span class="small" id="edgeState"></span><span class="small dim" id="suggLine"></span>
+  </div>
+  <canvas id="wave" width="1400" height="260"></canvas>
+  <div class="row small dim" id="legend"></div>
+  <div class="row">
+   <button id="pBefore">▶ Before (B)</button><button id="pAcross">▶ Across (Space)</button><button id="pAfter">▶ After (V)</button>
+   <button id="pStop">■ Stop (K)</button>
+   <label class="small">pre <input type="number" id="pre" value="3" min="0.5" max="30" step="0.5" style="width:60px">s</label>
+   <label class="small">post <input type="number" id="post" value="3" min="0.5" max="30" step="0.5" style="width:60px">s</label>
+   <label class="small"><input type="checkbox" id="loop"> loop</label>
+   <label class="small">speed <select id="speed"><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option></select></label>
+   <label class="small">view ±<select id="zoom"><option>3</option><option selected>6</option><option>12</option><option>25</option><option>60</option></select>s</label>
+  </div>
+  <div class="row">
+   <button data-n="-0.5">−0.5</button><button data-n="-0.1">−0.1</button><button data-n="-0.02">−0.02</button>
+   <button data-n="0.02">+0.02</button><button data-n="0.1">+0.1</button><button data-n="0.5">+0.5</button>
+   <button id="bPrev">◀ prev candidate (P)</button><button id="bNext">next candidate (N) ▶</button>
+   <button id="bAccept" class="pri">Accept edge (Enter)</button>
+   <button id="bReject">Reject ad (X)</button>
+  </div>
+  <div class="row small"><span class="dim">show:</span>
+   <label><input type="checkbox" class="cf" value="S" checked> sentence</label>
+   <label><input type="checkbox" class="cf" value="P" checked> pause</label>
+   <label><input type="checkbox" class="cf" value="Z" checked> silence</label>
+   <label><input type="checkbox" class="cf" value="R" checked> MP3 restart</label>
+   <label><input type="checkbox" class="cf" value="C" checked> chapter</label></div>
+  <div id="chips"></div>
+  <div class="row small"><b>Ad type:</b>
+   <div class="seg" id="typeSeg"><button data-t="inserted">inserted (I)</button><button data-t="host-read">host-read (H)</button><button data-t="cross-promo-unsure">cross-promo? (C)</button></div>
+   <span class="dim" id="typeGuess"></span>
+   <b style="margin-left:10px">Edge uncertainty ±s:</b>
+   <div class="seg" id="uncSeg"><button data-u="0.1">0.1 (1)</button><button data-u="0.25">0.25 (2)</button><button data-u="0.5">0.5 (3)</button><button data-u="1">1 (4)</button><button data-u="2">2 (5)</button><button data-u="5">5 (6)</button></div>
+  </div>
+  <div class="row small"><label>label / brand <input type="text" id="label" style="width:220px"></label>
+   <label>note <input type="text" id="note" style="width:320px"></label></div>
+  <div id="tx"></div>
+ </div>
+</main>
+<div id="help"><h3>Keys</h3><table>
+<tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>nudge edge ∓/± 0.1 s &nbsp; (<kbd>Shift</kbd> 0.5 s, <kbd>,</kbd> <kbd>.</kbd> 0.02 s)</td></tr>
+<tr><td><kbd>N</kbd> / <kbd>P</kbd></td><td>snap to next / previous candidate (types ticked below the waveform)</td></tr>
+<tr><td><kbd>Space</kbd></td><td>play across the edge (pre/post seconds); <kbd>B</kbd> before, <kbd>V</kbd> after, <kbd>K</kbd> stop</td></tr>
+<tr><td><kbd>Enter</kbd></td><td>accept this edge (then the other edge, then the next ad)</td></tr>
+<tr><td><kbd>Tab</kbd> / <kbd>Shift+Tab</kbd></td><td>switch start/end edge</td></tr>
+<tr><td><kbd>J</kbd> / <kbd>L</kbd></td><td>previous / next ad</td></tr>
+<tr><td><kbd>X</kbd></td><td>reject this proposal (not an ad); it is recorded as a rejected proposal</td></tr>
+<tr><td><kbd>I</kbd> <kbd>H</kbd> <kbd>C</kbd></td><td>ad type inserted / host-read / cross-promo-unsure</td></tr>
+<tr><td><kbd>1</kbd>…<kbd>6</kbd></td><td>edge uncertainty ±0.1, 0.25, 0.5, 1, 2, 5 s (optional but useful)</td></tr>
+<tr><td><kbd>-</kbd> <kbd>=</kbd></td><td>zoom the waveform out / in</td></tr>
+<tr><td><kbd>U</kbd> or <kbd>Ctrl+Z</kbd></td><td>undo</td></tr>
+<tr><td><kbd>E</kbd></td><td>export JSON</td></tr>
+<tr><td>mouse</td><td>click waveform = set the edge there; <kbd>Shift</kbd>+click = just listen there; click a word = edge at its start (start edge) or end (end edge); click the top timeline = move the focus point (then “+ Add missed ad”)</td></tr>
+</table><p class="dim">Work is autosaved in this browser (localStorage). Export often. <kbd>?</kbd> or <kbd>Esc</kbd> closes this.</p></div>
+<audio id="aud" preload="auto"></audio>
+<script>
+const D = /*__DATA__*/null;
+(function(){
+"use strict";
+const $=id=>document.getElementById(id);
+const KINDMAP={"inserted":"dynamic","host-read":"host_read","cross-promo-unsure":"cross_promo_unsure"};
+const UNC=[0.1,0.25,0.5,1,2,5];
+const TYPECOL={S:"#4da3ff",P:"#f5a524",Z:"#b07cf0",R:"#f0616d",C:"#3ecf8e"};
+const r2=x=>Math.round(x*100)/100;
+// ---------- pure helpers (also used by the self test) ----------
+function candPoints(side,data,types){
+  const out=[];
+  if(types.S||types.P) for(const g of data.gaps){
+    const a=g[0],b=g[1],len=b-a,sent=g[2]===1;
+    const t=len<0.08?(a+b)/2:(side==="start"?b-0.03:a+0.03);
+    if(sent&&types.S) out.push({t:r2(t),k:"S",len});
+    else if(len>=0.3&&types.P) out.push({t:r2(t),k:"P",len});
+  }
+  if(types.Z) for(const s of data.silences){out.push({t:s[0],k:"Z",len:s[1]-s[0]});out.push({t:s[1],k:"Z",len:s[1]-s[0]});}
+  if(types.R) for(const t of data.restarts) out.push({t:t,k:"R",len:0});
+  if(types.C) for(const c of data.chapters) out.push({t:c[0],k:"C",len:0,name:c[1]});
+  out.sort((x,y)=>x.t-y.t);
+  return out;
+}
+function nextCand(list,t,dir){
+  if(dir>0){for(const c of list) if(c.t>t+0.015) return c;}
+  else{for(let i=list.length-1;i>=0;i--) if(list[i].t<t-0.015) return list[i];}
+  return null;
+}
+function buildExport(S,data){
+  const acc=S.ads.filter(a=>a.status==="accepted"||a.status==="added").sort((a,b)=>a.start-b.start);
+  const key=data.meta.id;
+  const generic={}; generic[key]={ads:acc.map(a=>[r2(a.start),r2(a.end),a.label||""])};
+  const mapped=acc.map(a=>({label:a.label||"",kind:KINDMAP[a.type]||"unset",
+     owner:[r2(a.start),r2(a.end)],mapped:[r2(a.start),r2(a.end)],n_match:[0,0],
+     ad_type:a.type||"unset",boundary_uncertainty_s:[a.unc.start,a.unc.end],
+     edge_confirmed:[!!a.conf.start,!!a.conf.end],note:a.note||"",source:a.source,
+     proposed:a.sugg?[a.sugg.start,a.sugg.end]:null}));
+  return {
+    meta:{source:"marking helper "+data.meta.tool_version,episode:key,title:data.meta.title,audio:data.meta.audio,
+      clock:"seconds from the start of the reviewed audio file (owner clock == mapped clock)",
+      pipeline_proposals:data.meta.pipeline,created:new Date().toISOString(),
+      complete:S.ads.every(a=>a.status!=="pending"),
+      n_pending:S.ads.filter(a=>a.status==="pending").length,
+      notes:"generic = eval/groundtruth format {key:{ads:[[s,e,label]]}}; mapped = eval_work/owner/owner_mapped.json entry list with extra fields ad_type, boundary_uncertainty_s, edge_confirmed. kind is dynamic|host_read|cross_promo_unsure|unset."},
+    generic:generic,
+    mapped:{[key]:mapped},
+    rejected_proposals:S.ads.filter(a=>a.status==="rejected").map(a=>({start:a.sugg?a.sugg.start:a.start,end:a.sugg?a.sugg.end:a.end,label:a.label,source:a.source})),
+    pending_proposals:S.ads.filter(a=>a.status==="pending").map(a=>({start:a.start,end:a.end,label:a.label})),
+    session:S
+  };
+}
+function initState(data){
+  return {v:1,id:data.meta.id,ads:data.proposals.map(p=>({id:p.id,source:p.source,label:p.label.replace(/^(.{0,60}).*$/,"$1"),start:p.start,end:p.end,
+    sugg:{start:p.start,end:p.end},type:"",type_guess:p.type_guess,type_reason:p.type_reason,status:"pending",
+    conf:{start:false,end:false},unc:{start:null,end:null},note:""})),sel:0,side:"start",focus:null};
+}
+if(location.search.indexOf("selftest")>=0){
+  const st=initState(D); const a=st.ads[0]||{start:10,end:20,sugg:{start:10,end:20},conf:{},unc:{},label:"x",source:"pipeline"};
+  if(!st.ads.length) st.ads.push(a);
+  a.status="accepted";a.type="host-read";a.conf={start:true,end:true};a.unc={start:0.5,end:null};
+  const ex=buildExport(st,D);
+  const m=ex.mapped[D.meta.id][0], g=ex.generic[D.meta.id].ads[0];
+  const types={S:1,P:1,Z:1,R:1,C:1}, cl=candPoints("start",D,types), nx=cl.length?nextCand(cl,cl[0].t,1):null;
+  const ok=m.kind==="host_read"&&m.mapped[0]===r2(a.start)&&g.length===3&&m.boundary_uncertainty_s[0]===0.5&&(cl.length<2||nx&&nx.t>cl[0].t);
+  document.title=ok?"SELFTEST OK":"SELFTEST FAIL";document.body.innerHTML="<pre id='res'>"+(ok?"SELFTEST OK":"SELFTEST FAIL")+"</pre>";return;
+}
+// ---------- state ----------
+const KEY="marking:"+D.meta.id;
+let S=null,undo=[],focus=0,playTimer=null;
+if(!/fresh=1/.test(location.hash))try{const raw=localStorage.getItem(KEY); if(raw){const s=JSON.parse(raw); if(s&&s.id===D.meta.id) S=s;}}catch(e){}
+if(!S) S=initState(D);
+const aud=$("aud"); aud.src=D.meta.audio;
+const peaks=(function(){const b=atob(D.peaks_b64||""),u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u;})();
+const HZ=D.peaks_hz;
+const types=()=>{const o={};document.querySelectorAll(".cf").forEach(c=>o[c.value]=c.checked);return o;};
+const cur=()=>S.ads[S.sel];
+const edgeVal=()=>cur()?cur()[S.side]:(S.focus!=null?S.focus:0);
+function save(){try{localStorage.setItem(KEY,JSON.stringify(S));}catch(e){}}
+function snap(){undo.push(JSON.stringify(S));if(undo.length>200)undo.shift();}
+function setEdge(t,confirm){const a=cur();if(!a)return;snap();t=Math.max(0,Math.min(D.meta.duration,r2(t)));a[S.side]=t;a.conf[S.side]=true;if(a.status==="pending"||a.status==="rejected")a.status="pending";save();render();}
+function nudge(d){const a=cur();if(!a)return;setEdge(a[S.side]+d);}
+function fmt(t){const m=Math.floor(t/60),s=t-m*60;return m+":"+(s<10?"0":"")+s.toFixed(2);}
+// ---------- playback ----------
+function playRange(t0,t1){stop();t0=Math.max(0,t0);t1=Math.min(D.meta.duration,t1);aud.playbackRate=parseFloat($("speed").value);aud.currentTime=t0;aud.play().catch(()=>{});
+  const tick=()=>{if(aud.currentTime>=t1||aud.paused){if($("loop").checked&&!aud.paused){aud.currentTime=t0;}else{aud.pause();playTimer=null;return;}}playTimer=requestAnimationFrame(tick);drawWave();};playTimer=requestAnimationFrame(tick);}
+function stop(){if(playTimer)cancelAnimationFrame(playTimer);playTimer=null;aud.pause();drawWave();}
+const pre=()=>parseFloat($("pre").value)||3,post=()=>parseFloat($("post").value)||3;
+function playBefore(){const t=edgeVal();playRange(t-pre(),t);}
+function playAfter(){const t=edgeVal();playRange(t,t+post());}
+function playAcross(){const t=edgeVal();playRange(t-pre(),t+post());}
+// ---------- drawing ----------
+function fitCanvas(c){const r=c.getBoundingClientRect(),d=window.devicePixelRatio||1;const w=Math.round(r.width*d);if(c.width!==w)c.width=w;return d;}
+function drawWave(){
+  const c=$("wave");if(!c)return;const d=fitCanvas(c);const ctx=c.getContext("2d"),W=c.width,H=c.height;
+  const ed=edgeVal(),win=parseFloat($("zoom").value);const t0=ed-win,t1=ed+win,sc=W/(t1-t0);
+  ctx.clearRect(0,0,W,H);ctx.fillStyle="#0f1114";ctx.fillRect(0,0,W,H);
+  const wh=H*0.56,mid=wh/2;
+  // inside-ad shading
+  const a=cur();
+  if(a){const s=Math.max(t0,a.start),e=Math.min(t1,a.end);if(e>s){ctx.fillStyle="rgba(255,209,102,0.10)";ctx.fillRect((s-t0)*sc,0,(e-s)*sc,H);}}
+  for(let x=0;x<W;x++){const ta=t0+x/sc,tb=t0+(x+1)/sc;let i0=Math.floor(ta*HZ),i1=Math.max(i0+1,Math.ceil(tb*HZ)),m=0;
+    for(let i=Math.max(0,i0);i<i1&&i<peaks.length;i++)if(peaks[i]>m)m=peaks[i];
+    const h=Math.pow(m/255,1.6)*mid;ctx.fillStyle="#5b7fa8";ctx.fillRect(x,mid-h,1,2*h||1);}
+  // words
+  ctx.font=(11*d)+"px system-ui";ctx.textBaseline="middle";const wy=wh+8*d,wh2=22*d;
+  for(const w of D.words){if(w[1]<t0||w[0]>t1)continue;const x0=(w[0]-t0)*sc,x1=(w[1]-t0)*sc;
+    ctx.fillStyle="#2a3140";ctx.fillRect(x0,wy,Math.max(1,x1-x0-1),wh2);
+    if(x1-x0>ctx.measureText(w[2]).width+4){ctx.fillStyle="#cfd6e3";ctx.fillText(w[2],x0+2,wy+wh2/2);}}
+  // candidates
+  const cy=wy+wh2+10*d,tp=types();const list=candPoints(S.side,D,tp);
+  for(const k of list){if(k.t<t0||k.t>t1)continue;const x=(k.t-t0)*sc;ctx.strokeStyle=TYPECOL[k.k];ctx.lineWidth=(k.k==="R"?3:1.5)*d;ctx.beginPath();ctx.moveTo(x,cy);ctx.lineTo(x,H-2);ctx.stroke();
+    ctx.fillStyle=TYPECOL[k.k];ctx.fillText(k.k,x+2,cy+6*d);}
+  // suggestion (dashed) and edge
+  if(a&&a.sugg&&!$("hideSugg").checked){const x=(a.sugg[S.side]-t0)*sc;ctx.setLineDash([6*d,5*d]);ctx.strokeStyle="#9aa3b2";ctx.lineWidth=1.5*d;ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();ctx.setLineDash([]);}
+  const xe=(ed-t0)*sc;ctx.strokeStyle="#ffd166";ctx.lineWidth=2.5*d;ctx.beginPath();ctx.moveTo(xe,0);ctx.lineTo(xe,H);ctx.stroke();
+  if(a&&a.unc[S.side]){const u=a.unc[S.side]*sc;ctx.fillStyle="rgba(240,165,36,0.18)";ctx.fillRect(xe-u,0,2*u,wh);}
+  // time axis ticks
+  ctx.fillStyle="#6f7889";ctx.font=(10*d)+"px system-ui";const step=win>30?10:win>8?2:1;
+  for(let t=Math.ceil(t0/step)*step;t<t1;t+=step){const x=(t-t0)*sc;ctx.fillRect(x,0,1,6*d);ctx.fillText(fmt(t),x+3,10*d);}
+  // playhead
+  if(!aud.paused||aud.currentTime>0){const p=aud.currentTime;if(p>=t0&&p<=t1){const x=(p-t0)*sc;ctx.strokeStyle="#3ecf8e";ctx.lineWidth=2*d;ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}}
+  c._geo={t0,sc,d};
+}
+function drawTimeline(){
+  const c=$("timeline"),d=fitCanvas(c),ctx=c.getContext("2d"),W=c.width,H=c.height;ctx.fillStyle="#0f1114";ctx.fillRect(0,0,W,H);
+  const dur=D.meta.duration,sc=W/dur;
+  for(let x=0;x<W;x++){const i0=Math.floor(x/sc*HZ),i1=Math.floor((x+1)/sc*HZ);let m=0;for(let i=i0;i<i1&&i<peaks.length;i+=3)if(peaks[i]>m)m=peaks[i];
+    const h=Math.pow(m/255,1.6)*H*0.45;ctx.fillStyle="#2e3a4d";ctx.fillRect(x,H*0.5-h,1,2*h||1);}
+  for(const r of D.restarts){ctx.fillStyle="rgba(240,97,109,0.6)";ctx.fillRect(r*sc,H-6*d,1.5*d,6*d);}
+  S.ads.forEach((a,i)=>{ctx.fillStyle=a.status==="rejected"?"rgba(240,97,109,0.25)":a.status==="accepted"||a.status==="added"?"rgba(62,207,142,0.55)":"rgba(245,165,36,0.5)";
+    ctx.fillRect(a.start*sc,0,Math.max(2,(a.end-a.start)*sc),H*0.28);if(i===S.sel){ctx.strokeStyle="#ffd166";ctx.lineWidth=2*d;ctx.strokeRect(a.start*sc,1,Math.max(2,(a.end-a.start)*sc),H*0.28);}});
+  if(S.focus!=null){ctx.fillStyle="#ffd166";ctx.fillRect(S.focus*sc,0,2*d,H);}
+  if(!aud.paused){ctx.fillStyle="#3ecf8e";ctx.fillRect(aud.currentTime*sc,0,2*d,H);}
+}
+// ---------- render ----------
+function render(){
+  $("title").textContent=D.meta.title;
+  $("metaline").textContent=fmt(D.meta.duration)+" · "+D.meta.n_restarts+" MP3 restarts ("+D.meta.restarts_per_hour+"/h)"+(D.meta.second_download?" · 2 downloads diffed":"");
+  const act=S.ads.filter(a=>a.status!=="rejected");let nconf=0;act.forEach(a=>{nconf+=(a.conf.start?1:0)+(a.conf.end?1:0);});
+  $("progress").textContent=nconf+" / "+(act.length*2)+" edges confirmed · "+S.ads.filter(a=>a.status==="pending").length+" ads pending";
+  const L=$("list");L.innerHTML="";
+  S.ads.forEach((a,i)=>{const e=document.createElement("div");e.className="card st-"+a.status+(i===S.sel?" sel":"");
+    e.innerHTML="<div class='t'>"+fmt(a.start)+" → "+fmt(a.end)+" <span class='dim small'>("+Math.round(a.end-a.start)+"s)</span></div><div class='small dim'>"+(a.source==="manual"?"added by you":a.source)+" · "+esc(a.label||"(no label)")+"</div><div class='small'>"+(a.type||"<span class='dim'>type?</span>")+" · "+a.status+"</div>";
+    e.onclick=()=>{S.sel=i;S.side="start";save();render();};L.appendChild(e);});
+  const a=cur();
+  $("adHead").textContent=a?("Ad "+(S.sel+1)+" of "+S.ads.length):"No ad selected — click the top timeline, then “+ Add missed ad”.";
+  $("adWhy").textContent=a&&a.source==="slot-diff"?"proposed from the two-download diff":"";
+  $("sideStart").className=S.side==="start"?"on":"";$("sideEnd").className=S.side==="end"?"on":"";
+  $("edgeTime").textContent=a?fmt(a[S.side]):"";$("edgeInput").value=a?a[S.side].toFixed(2):"";
+  $("edgeState").innerHTML=a?(a.conf[S.side]?"<span style='color:var(--ok)'>confirmed by you</span>":"<span class='unc'>suggestion — not confirmed yet</span>"):"";
+  $("suggLine").textContent=a&&a.sugg&&!$("hideSugg").checked?"suggested "+a.sugg[S.side].toFixed(2)+" ("+(a[S.side]-a.sugg[S.side]>=0?"+":"")+(a[S.side]-a.sugg[S.side]).toFixed(2)+")":"";
+  document.querySelectorAll("#typeSeg button").forEach(b=>b.className=a&&a.type===b.dataset.t?"on":"");
+  document.querySelectorAll("#uncSeg button").forEach(b=>b.className=a&&a.unc[S.side]===parseFloat(b.dataset.u)?"on":"");
+  $("typeGuess").textContent=a&&a.type_guess&&!$("hideSugg").checked?"suggested: "+a.type_guess+" ("+a.type_reason+")":"";
+  if(document.activeElement!==$("label"))$("label").value=a?a.label:"";if(document.activeElement!==$("note"))$("note").value=a?a.note:"";
+  renderChips();renderTx();drawWave();drawTimeline();
+  $("legend").innerHTML="<span style='color:#9aa3b2'>┆ dashed = suggestion</span> · <span style='color:#ffd166'>│ yellow = your edge</span> · <span style='color:#3ecf8e'>│ green = playhead</span> · "+Object.keys(TYPECOL).map(k=>"<span style='color:"+TYPECOL[k]+"'>"+k+"</span>").join(" ")+" = S sentence break, P pause ≥0.3 s, Z silence, R MP3 restart, C chapter · shaded = inside the ad";
+}
+function esc(s){return String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+function renderChips(){
+  const box=$("chips");box.innerHTML="";const a=cur();if(!a)return;const ed=a[S.side],win=parseFloat($("zoom").value);
+  const NAME={S:"sentence",P:"pause",Z:"silence",R:"restart",C:"chapter"};
+  const l=candPoints(S.side,D,types()).filter(k=>Math.abs(k.t-ed)<=win).sort((x,y)=>Math.abs(x.t-ed)-Math.abs(y.t-ed)).slice(0,18).sort((x,y)=>x.t-y.t);
+  for(const k of l){const d=k.t-ed;const e=document.createElement("span");e.className="chip t-"+k.k+(Math.abs(d)<0.015?" cur":"");
+    e.textContent=NAME[k.k]+" "+(d>=0?"+":"")+d.toFixed(2)+"s"+(k.len>0?" ("+k.len.toFixed(1)+"s gap)":"");e.title=fmt(k.t);e.onclick=()=>setEdge(k.t);box.appendChild(e);}
+}
+function renderTx(){
+  const a=cur(),box=$("tx");if(!a){box.textContent="";return;}const ed=a[S.side],win=Math.max(8,parseFloat($("zoom").value));
+  let h="",placed=false;
+  for(const w of D.words){if(w[1]<ed-win||w[0]>ed+win)continue;
+    const inside=w[0]>=a.start-0.001&&w[1]<=a.end+0.001;
+    if(!placed&&w[0]>=ed){h+="<span class='mk'>┃</span> ";placed=true;}
+    h+="<span class='w"+(inside?" in":"")+"' data-s='"+w[0]+"' data-e='"+w[1]+"' title='"+w[0].toFixed(2)+"–"+w[1].toFixed(2)+"'>"+esc(w[2])+"</span> ";}
+  if(!placed)h+="<span class='mk'>┃</span>";box.innerHTML=h;
+  box.querySelectorAll("span.w").forEach(s=>s.onclick=()=>setEdge(S.side==="start"?parseFloat(s.dataset.s):parseFloat(s.dataset.e)));
+}
+// ---------- actions ----------
+function acceptEdge(){const a=cur();if(!a)return;snap();a.conf[S.side]=true;
+  if(!(a.conf.start&&a.conf.end)){S.side=a.conf.start?"end":"start";}
+  else if(!a.type){alert("Pick the ad type (inserted / host-read / cross-promo-unsure) to finish this ad.");}
+  else{if(a.status==="pending")a.status="accepted";if(S.sel<S.ads.length-1){S.sel++;S.side="start";}}
+  save();render();}
+function rejectAd(){const a=cur();if(!a)return;snap();a.status="rejected";if(S.sel<S.ads.length-1){S.sel++;S.side="start";}save();render();}
+function setType(t){const a=cur();if(!a)return;snap();a.type=t;if(a.status==="pending"&&a.conf.start&&a.conf.end)a.status="accepted";save();render();}
+function setUnc(u){const a=cur();if(!a)return;snap();a.unc[S.side]=(a.unc[S.side]===u?null:u);save();render();}
+function addAd(){const t=S.focus!=null?S.focus:(cur()?cur().start:aud.currentTime);snap();
+  const a={id:"m"+Date.now(),source:"manual",label:"",start:r2(t),end:r2(Math.min(D.meta.duration,t+30)),sugg:null,type:"",type_guess:"",type_reason:"",status:"added",conf:{start:true,end:false},unc:{start:null,end:null},note:""};
+  S.ads.push(a);S.ads.sort((x,y)=>x.start-y.start);S.sel=S.ads.indexOf(a);S.side="end";save();render();}
+function doExport(){
+  const pend=S.ads.filter(a=>a.status==="pending").length,unset=S.ads.filter(a=>(a.status==="accepted"||a.status==="added")&&!a.type).length;
+  if((pend||unset)&&!confirm((pend?pend+" ad(s) still pending (not exported as ads). ":"")+(unset?unset+" ad(s) have no type (exported as kind \"unset\"). ":"")+"Export anyway?"))return;
+  const blob=new Blob([JSON.stringify(buildExport(S,D),null,1)],{type:"application/json"});
+  const u=URL.createObjectURL(blob),el=document.createElement("a");el.href=u;el.download="marking_"+D.meta.id+".json";document.body.appendChild(el);el.click();setTimeout(()=>{URL.revokeObjectURL(u);el.remove();},500);}
+function doUndo(){if(!undo.length)return;S=JSON.parse(undo.pop());save();render();}
+function pick(i){if(i<0||i>=S.ads.length)return;S.sel=i;S.side="start";save();render();}
+// ---------- wiring ----------
+$("sideStart").onclick=()=>{S.side="start";render();};$("sideEnd").onclick=()=>{S.side="end";render();};
+document.querySelectorAll("button[data-n]").forEach(b=>b.onclick=()=>nudge(parseFloat(b.dataset.n)));
+$("bNext").onclick=()=>jump(1);$("bPrev").onclick=()=>jump(-1);
+function jump(dir){const a=cur();if(!a)return;const k=nextCand(candPoints(S.side,D,types()),a[S.side],dir);if(k)setEdge(k.t);}
+$("bAccept").onclick=acceptEdge;$("bReject").onclick=rejectAd;$("btnAdd").onclick=addAd;$("btnUndo").onclick=doUndo;$("btnExport").onclick=doExport;
+$("pBefore").onclick=playBefore;$("pAfter").onclick=playAfter;$("pAcross").onclick=playAcross;$("pStop").onclick=stop;
+$("hideSugg").onchange=render;$("zoom").onchange=render;document.querySelectorAll(".cf").forEach(c=>c.onchange=render);
+$("edgeInput").onchange=()=>setEdge(parseFloat($("edgeInput").value));
+$("label").oninput=()=>{const a=cur();if(a){a.label=$("label").value;save();}};$("note").oninput=()=>{const a=cur();if(a){a.note=$("note").value;save();}};
+document.querySelectorAll("#typeSeg button").forEach(b=>b.onclick=()=>setType(b.dataset.t));
+document.querySelectorAll("#uncSeg button").forEach(b=>b.onclick=()=>setUnc(parseFloat(b.dataset.u)));
+$("btnHelp").onclick=()=>{$("help").style.display=$("help").style.display==="block"?"none":"block";};
+$("btnLoad").onclick=()=>$("fileLoad").click();
+$("fileLoad").onchange=e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>{try{const j=JSON.parse(r.result);const s=j.session||j;if(s.id!==D.meta.id)throw new Error("different episode");S=s;save();render();}catch(x){alert("Could not load: "+x.message);}};r.readAsText(f);};
+$("wave").addEventListener("click",ev=>{const c=$("wave"),g=c._geo;if(!g)return;const r=c.getBoundingClientRect();const t=g.t0+((ev.clientX-r.left)*g.d)/g.sc;
+  if(ev.shiftKey){playRange(t-1,t+post());}else setEdge(t);});
+$("timeline").addEventListener("click",ev=>{const c=$("timeline"),r=c.getBoundingClientRect();const t=(ev.clientX-r.left)/r.width*D.meta.duration;S.focus=r2(t);
+  const hit=S.ads.findIndex(a=>t>=a.start&&t<=a.end);if(hit>=0){S.sel=hit;S.side=Math.abs(t-S.ads[hit].start)<Math.abs(t-S.ads[hit].end)?"start":"end";}
+  aud.currentTime=t;save();render();});
+document.addEventListener("keydown",ev=>{
+  const tag=(ev.target.tagName||"").toLowerCase();if(tag==="input"&&ev.target.type==="text")return;if(tag==="input"&&ev.target.type==="number"&&!/^(Arrow|Enter|Tab|Escape)/.test(ev.key))return;
+  const k=ev.key;let used=true;
+  if(ev.ctrlKey&&(k==="z"||k==="Z"))doUndo();
+  else if(ev.ctrlKey||ev.metaKey||ev.altKey)used=false;
+  else if(k==="?"){$("btnHelp").onclick();}
+  else if(k==="Escape"){$("help").style.display="none";stop();}
+  else if(k==="ArrowLeft")nudge(ev.shiftKey?-0.5:-0.1);
+  else if(k==="ArrowRight")nudge(ev.shiftKey?0.5:0.1);
+  else if(k===",")nudge(-0.02);else if(k===".")nudge(0.02);
+  else if(k==="n"||k==="N")jump(1);else if(k==="p"||k==="P")jump(-1);
+  else if(k===" ")playAcross();else if(k==="b"||k==="B")playBefore();else if(k==="v"||k==="V")playAfter();else if(k==="k"||k==="K")stop();
+  else if(k==="Enter")acceptEdge();
+  else if(k==="Tab"){S.side=S.side==="start"?"end":"start";render();}
+  else if(k==="j"||k==="J")pick(S.sel-1);else if(k==="l"||k==="L")pick(S.sel+1);
+  else if(k==="x"||k==="X")rejectAd();
+  else if(k==="i"||k==="I")setType("inserted");else if(k==="h"||k==="H")setType("host-read");else if(k==="c"||k==="C")setType("cross-promo-unsure");
+  else if(k>="1"&&k<="6")setUnc(UNC[parseInt(k)-1]);
+  else if(k==="-"){const z=$("zoom"),i=z.selectedIndex;if(i<z.options.length-1){z.selectedIndex=i+1;render();}}
+  else if(k==="="||k==="+"){const z=$("zoom"),i=z.selectedIndex;if(i>0){z.selectedIndex=i-1;render();}}
+  else if(k==="u"||k==="U")doUndo();else if(k==="e"||k==="E")doExport();
+  else used=false;
+  if(used)ev.preventDefault();});
+aud.addEventListener("timeupdate",()=>{if(!aud.paused)drawTimeline();});
+window.addEventListener("resize",render);
+const hm=/ad=(\d+)(?:&side=(start|end))?/.exec(location.hash);if(hm){S.sel=Math.min(S.ads.length-1,parseInt(hm[1]));if(hm[2])S.side=hm[2];}
+render();
+window.__marking={candPoints,nextCand,buildExport,initState,data:D,get S(){return S;}};
+})();
+</script></body></html>
