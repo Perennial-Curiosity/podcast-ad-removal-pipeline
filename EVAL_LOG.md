@@ -2894,3 +2894,32 @@ duplicate/reverb or duplicate/url votes that no longer pass the evidence gate
 "shell"). Remaining diffs are small edge moves where a `code-` CTA now
 contributes a vote. This is not a request to default the flags on; it is the
 score of the ported behaviour for Muse's review.
+
+## Experiment 26 — learned edge picker infrastructure (PAD_EDGE_RANKER, flag OFF), 2026-12-05
+
+Infrastructure only (Nathan, t60u/t64u): `pipeline/edge_ranker.py` + `eval/edge_ranker/`.
+No model is shipped and nothing was tuned; the run below only proves the plumbing.
+
+* Flag-off identity: `detect_ad_blocks` on the 24 cached SB transcripts is byte-identical
+  to main a9289be (block JSON and logs) on 24/24 episodes.
+* Online == offline: with a model trained on SB minus Vergecast (semantic head
+  `head_vergecast`), the pipeline stage and the harness produce identical blocks on
+  the 3 Vergecast episodes.
+* Harness scorer reproduces sb_score on main: 74/102, 28 FP, median 6.69 s, 24.3% / 33.8%.
+
+### Plumbing check — SB all-24, leave-one-show-out, default settings (NOT a verdict)
+
+Margin 0.1, tol 0.5 s, per-fold Exp 24 semantic heads, owner 286/287 never used.
+
+| config | found | FP | median | <=1s | <=2s | p90 |
+|---|---|---|---|---|---|---|
+| main | 74/102 | 28 | 6.69 | 24.3% | 33.8% | 44.1 |
+| ranker LR | 73/102 | 29 | 7.03 | 19.9% | 30.1% | 44.1 |
+| ranker GBT | 74/102 | 28 | 7.03 | 20.9% | 29.1% | 44.6 |
+
+LR moved 69 matched edges (31 closer, 38 farther; 9 lost / 2 gained within 1 s);
+GBT moved 35 (13 / 22; 5 lost / 0 gained). Bootstrap 95% CI of the within-1 s change:
+LR (-9.8, +1.1) pp, GBT (-6.9, -0.7) pp. With 102 noisy labels (rotated inserted ads)
+and 2-3k candidate rows per fold this is expected to be weak; the numbers say the
+pipeline runs end to end, not whether the idea works. The real test is the held-out
+hand-marked set.

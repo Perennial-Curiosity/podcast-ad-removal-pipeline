@@ -1,0 +1,5 @@
+{
+  "note": "Held-out episodes/shows are never trained or tuned on (hard error). Owner truth Unsubscribe 286/287 is always never-train, whatever this file says.",
+  "heldout": ["show:the-daily", "show:casefile"],
+  "never_train": []
+}

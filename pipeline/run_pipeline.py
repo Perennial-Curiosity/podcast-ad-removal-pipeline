@@ -376,6 +376,13 @@ SOUNDCHANGE_PODGUARD = os.environ.get("PAD_SOUNDCHANGE_PODGUARD") == "1"
 # next to an accepted block (or next to a URL suspect for another brand)
 # and merge neighbouring ad blocks whose gap is tiny or reads as an ad.
 POD_MERGE = os.environ.get("PAD_POD_MERGE") == "1"
+# Learned edge picker (OFF by default; PAD_EDGE_RANKER=1 plus
+# PAD_EDGE_RANKER_MODEL=<model.json>). Re-places each final block edge at
+# the best-scoring candidate within EDGE_RANKER_WINDOW s when it beats
+# keeping the edge by the model's margin. No-op when the model file is
+# missing or needs an input that is unavailable. See pipeline/edge_ranker.py
+# and eval/edge_ranker/README.md.
+EDGE_RANKER = os.environ.get("PAD_EDGE_RANKER") == "1"
 POD_GAP_S = 45.0
 POD_TIGHT_GAP_S = 6.0
 # Exp 20b: promotion needs sponsorship language (strong commercial or an
@@ -3281,6 +3288,31 @@ def _final_floor_recheck(blocks, pre_stage, duration):
                 f"dropped ({len(srcs)} pre-stage sources)")
     return out
 
+def _edge_ranker_blocks(blocks, words, mp3_path, duration):
+    """PAD_EDGE_RANKER: see pipeline/edge_ranker.py. Returns blocks
+    unchanged (and logs why) when the model or an input is unavailable."""
+    path = os.environ.get("PAD_EDGE_RANKER_MODEL", "")
+    if not path or not os.path.exists(path):
+        log(f"  edge ranker: no model file ({path or 'PAD_EDGE_RANKER_MODEL unset'}); skipped")
+        return blocks
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import edge_ranker as _er
+        model = _er.load_model(path)
+        out, info = _er.rerank_blocks(
+            sorted(blocks), words, mp3_path=mp3_path, duration=duration, model=model,
+            sem_model_dir=os.environ.get("PAD_EDGE_RANKER_SEM_MODEL") or None,
+            min_len=EDGE_MIN_AD_LEN, max_len=MAX_AD_LEN)
+    except Exception as exc:  # never break detection on the experimental stage
+        log(f"  edge ranker: failed ({exc!r}); skipped")
+        return blocks
+    for m in info.get("moves", []):
+        log(f"  edge ranker: {m}")
+    if info.get("skipped"):
+        log(f"  edge ranker: skipped ({info['skipped']})")
+    return out
+
+
 def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
                      own_domains=None, candidates_out=None, own_identity=None,
                      audio_duration=None):
@@ -4181,6 +4213,12 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
             continue
         _checked.append((s, e, l))
     blocks = _checked
+
+    # Learned edge picker (flag off by default). Last edge stage, so the
+    # offline harness (eval/edge_ranker) sees exactly these inputs.
+    if EDGE_RANKER and blocks:
+        blocks = _edge_ranker_blocks(blocks, words, mp3_path,
+                                     audio_duration or duration)
 
     # Suspect reel (2026-10-22, per the owner): low-confidence candidates
     # that did not become marked blocks. Replaces the old cluster-popular
