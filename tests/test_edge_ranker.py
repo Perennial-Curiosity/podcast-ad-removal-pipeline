@@ -245,3 +245,16 @@ def test_missing_inputs_make_the_stage_a_noop():
     m["requires"] = ["slot"]
     out, info = E.rerank_blocks(b, W, None, 100.0, m)
     assert out == b and "slot" in info["skipped"]
+
+
+def test_shared_signal_module_is_the_single_implementation():
+    import signal_common as SC
+    assert E.mp3_restart_times is SC.mp3_restart_times and E.sem_embed is SC.sem_embed
+    assert E.sentences is SC.sentences and E.sem_model is SC.sem_model
+    s = SC.sentences(words_at([(0, "one two."), (0.5, "three four"), (9, "five six seven")]))
+    assert [x[2] for x in s] == ["one two.", "three four", "five six seven"]   # split after '.', then at the 1 s gap
+    Em = np.arange(6, dtype=np.float32).reshape(3, 2)
+    F = SC.sem_features(Em)
+    assert F.shape == (3, 6) and list(F[1]) == [0, 1, 2, 3, 4, 5] and list(F[0][:2]) == [0, 0] and list(F[2][4:]) == [0, 0]
+    head = {"w": [0.0] * 6, "b": 0.0}
+    assert np.allclose(SC.sem_probs_from_embeddings(Em, head), 0.5) and len(SC.sem_probs_from_embeddings(Em[:0], head)) == 0

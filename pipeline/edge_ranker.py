@@ -26,8 +26,13 @@ import math
 import os
 import re
 import subprocess
+import sys
 
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from signal_common import (mp3_restart_times, sem_model, sentences, sem_embed,  # noqa: E402,F401
+                           sem_features, sem_probs_from_embeddings as sem_probs)
 
 VERSION = "edge-ranker-1"
 SR = 16000
@@ -66,154 +71,13 @@ SEM_FEATURES = ("sem_in", "sem_out", "sem_delta", "sem_avail")
 VAD_FEATURES = ("vad_in", "vad_out", "vad_delta", "vad_avail")
 
 
-# --------------------------------------------------------------------------
-# MP3 encoder-restart frames (same algorithm as PR #17 _mp3_restart_times;
-# kept here so this module stands alone until #17 is merged).
-_MP3_BR = {1: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320),
-           2: (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)}
-_MP3_SR = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
-
-
-def _mp3_frame_header(b, o):
-    if o + 4 > len(b) or b[o] != 0xFF or (b[o + 1] & 0xE0) != 0xE0:
-        return None
-    ver = (b[o + 1] >> 3) & 3
-    layer = (b[o + 1] >> 1) & 3
-    bri = (b[o + 2] >> 4) & 15
-    sri = (b[o + 2] >> 2) & 3
-    if ver == 1 or layer != 1 or bri in (0, 15) or sri == 3:
-        return None
-    mpeg1 = ver == 3
-    br = _MP3_BR[1 if mpeg1 else 2][bri] * 1000
-    sr = _MP3_SR[ver][sri]
-    pad = (b[o + 2] >> 1) & 1
-    flen = (144 if mpeg1 else 72) * br // sr + pad
-    return flen, (1152 if mpeg1 else 576), sr, mpeg1, not (b[o + 1] & 1)
-
-
-def _mp3_skip_id3(b, o):
-    if b[o:o + 3] == b"ID3" and o + 10 <= len(b):
-        sz = ((b[o + 6] & 127) << 21) | ((b[o + 7] & 127) << 14) | \
-             ((b[o + 8] & 127) << 7) | (b[o + 9] & 127)
-        return o + 10 + sz + (10 if b[o + 5] & 0x10 else 0)
-    return o
-
-
+# Shared signal code (MP3 restarts, semantic scoring): pipeline/signal_common.py
 def episode_restarts(path):
     """Restart times, or None when the file is not a parsable MP3."""
     if not path:
         return None
     t, d = mp3_restart_times(path)
     return t if d > 0 else None
-
-
-def mp3_restart_times(path, mdb_min=100, cluster_s=1.0):
-    """Times (s) of MP3 encoder-restart frames (main_data_begin == 0 right
-    after a frame with main_data_begin >= mdb_min, clustered). Returns
-    (times, duration_s) or ([], 0.0) when the file is not a clean Layer III
-    stream."""
-    try:
-        with open(path, "rb") as f:
-            b = f.read()
-    except (OSError, TypeError):
-        return [], 0.0
-    n = len(b)
-    o = _mp3_skip_id3(b, 0)
-    t = 0.0
-    junk = frames = 0
-    prev_mdb = None
-    out = []
-    while o + 4 <= n:
-        h = _mp3_frame_header(b, o)
-        if h is not None and o + h[0] + 4 <= n and _mp3_frame_header(b, o + h[0]) is None \
-                and b[o + h[0]:o + h[0] + 3] not in (b"TAG", b"ID3"):
-            h = None
-        if h is None:
-            if b[o:o + 3] == b"ID3":
-                o2 = _mp3_skip_id3(b, o)
-                if o2 > o:
-                    o = o2
-                    continue
-            if b[o:o + 3] == b"TAG" and n - o == 128:
-                break
-            o += 1
-            junk += 1
-            continue
-        flen, spf, sr, mpeg1, crc = h
-        p = o + 4 + (2 if crc else 0)
-        if p + 2 > n or flen <= 0:
-            break
-        mdb = ((b[p] << 1) | (b[p + 1] >> 7)) if mpeg1 else b[p]
-        if mdb == 0 and prev_mdb is not None and prev_mdb >= mdb_min:
-            if not out or t - out[-1] > cluster_s:
-                out.append(round(t, 3))
-        prev_mdb = mdb
-        frames += 1
-        t += spf / sr
-        o += flen
-    if frames < 100 or junk > 0.05 * n:
-        return [], 0.0
-    return out, t
-
-
-# --------------------------------------------------------------------------
-# Semantic sentence scores (same sentence split / embedding / head form as
-# Exp 24, PR #16).
-_SEM = {}
-
-
-def sem_model(model_dir):
-    if model_dir in _SEM:
-        return _SEM[model_dir]
-    from tokenizers import Tokenizer
-    tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
-    raw = open(os.path.join(model_dir, "model.safetensors"), "rb").read()
-    n = int.from_bytes(raw[:8], "little")
-    hdr = json.loads(raw[8:8 + n])
-    name = [k for k in hdr if k != "__metadata__"][0]
-    meta = hdr[name]
-    dt = {"F32": np.float32, "F16": np.float16}[meta["dtype"]]
-    a, b = meta["data_offsets"]
-    emb = np.frombuffer(raw[8 + n + a:8 + n + b], dtype=dt).reshape(meta["shape"]).astype(np.float32)
-    special = {i for i in (tok.token_to_id(t) for t in ("[CLS]", "[SEP]", "[PAD]")) if i is not None}
-    _SEM[model_dir] = (tok, emb, special)
-    return _SEM[model_dir]
-
-
-def sentences(words, max_words=40, gap_s=1.0):
-    out, cur = [], []
-    for w in sorted(words):
-        if cur and (w[0] - cur[-1][1] >= gap_s or len(cur) >= max_words):
-            out.append((cur[0][0], cur[-1][1], " ".join(x[2].strip() for x in cur)))
-            cur = []
-        cur.append(w)
-        if w[2].strip()[-1:] in ".?!":
-            out.append((cur[0][0], cur[-1][1], " ".join(x[2].strip() for x in cur)))
-            cur = []
-    if cur:
-        out.append((cur[0][0], cur[-1][1], " ".join(x[2].strip() for x in cur)))
-    return out
-
-
-def sem_embed(texts, model_dir):
-    tok, emb, special = sem_model(model_dir)
-    out = np.zeros((len(texts), emb.shape[1]), np.float32)
-    for k, enc in enumerate(tok.encode_batch(list(texts), add_special_tokens=False)):
-        ids = [i for i in enc.ids if i not in special and i < len(emb)]
-        if ids:
-            v = emb[ids].mean(0)
-            out[k] = v / (np.linalg.norm(v) + 1e-8)
-    return out
-
-
-def sem_probs(E, head):
-    """Exp 24 head on [previous, current, next] sentence embeddings."""
-    if len(E) == 0:
-        return np.zeros(0)
-    z = np.zeros((1, E.shape[1]), np.float32)
-    X = np.hstack([np.vstack([z, E[:-1]]), E, np.vstack([E[1:], z])])
-    s = X @ np.asarray(head["w"], np.float32) + float(head["b"])
-    return 1.0 / (1.0 + np.exp(-s))
 
 
 # --------------------------------------------------------------------------
