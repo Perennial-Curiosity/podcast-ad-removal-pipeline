@@ -28,6 +28,7 @@ mentioned AND an opening cue phrase precedes it AND a closing boundary
 is uncertain for an episode, the episode is left unmarked and flagged.
 """
 
+import bisect
 import contextlib
 import difflib
 import fcntl
@@ -387,6 +388,20 @@ POD_MERGE_STRICT = os.environ.get("PAD_POD_MERGE_STRICT") == "1"
 POD_TOUCH_GAP_S = 1.0
 POD_END_GAP_S = 1.5
 POD_END_PAD_S = 0.5
+# Exp 25: MP3 splice snap (OFF by default; PAD_MP3_SPLICE_SNAP=1). Ad
+# insertion and segment-based editing stitch separately encoded MP3 pieces
+# together. Each piece starts with an empty bit reservoir, so the first frame
+# after a splice has main_data_begin == 0 right after a frame that pointed
+# far back into the reservoir. A byte-level frame-header scan (no decode)
+# finds those encoder-restart frames. A block that overlaps one spliced
+# segment (two consecutive restarts) by IoU >= PAD_MP3_SPLICE_IOU takes the
+# segment's edges. Only in files with at most PAD_MP3_SPLICE_MAX_PER_H
+# restarts per hour (dense files restart for other reasons). Optional
+# single-edge snap to the nearest restart within PAD_MP3_SPLICE_SINGLE_W s
+# (0 = off). Tunables are read at call time; see _mp3_splice_snap_edges.
+MP3_SPLICE_SNAP = os.environ.get("PAD_MP3_SPLICE_SNAP") == "1"
+MP3_RESTART_MDB_MIN = 100      # previous frame's main_data_begin (bytes)
+MP3_RESTART_CLUSTER_S = 1.0    # restarts closer than this count once
 SOUNDCHANGE_TRIM_S = 90
 SOUNDCHANGE_TRIM_PCT = 98.0
 SOUNDCHANGE_TRIM_MIN_S = 8
@@ -3281,6 +3296,167 @@ def _final_floor_recheck(blocks, pre_stage, duration):
                 f"dropped ({len(srcs)} pre-stage sources)")
     return out
 
+# ---- Exp 25: MP3 splice snap (PAD_MP3_SPLICE_SNAP) ----
+_MP3_BR = {1: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320),
+           2: (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)}
+_MP3_SR = {3: (44100, 48000, 32000), 2: (22050, 24000, 16000), 0: (11025, 12000, 8000)}
+
+
+def _mp3_frame_header(b, o):
+    """Parse a 4-byte MPEG audio Layer III frame header at offset o.
+    Returns (frame_len, samples_per_frame, sample_rate, mpeg1, crc) or None.
+    Free-format and reserved bitrate / sample-rate values are rejected."""
+    if o + 4 > len(b) or b[o] != 0xFF or (b[o + 1] & 0xE0) != 0xE0:
+        return None
+    ver = (b[o + 1] >> 3) & 3
+    layer = (b[o + 1] >> 1) & 3
+    bri = (b[o + 2] >> 4) & 15
+    sri = (b[o + 2] >> 2) & 3
+    if ver == 1 or layer != 1 or bri in (0, 15) or sri == 3:
+        return None
+    mpeg1 = ver == 3
+    br = _MP3_BR[1 if mpeg1 else 2][bri] * 1000
+    sr = _MP3_SR[ver][sri]
+    pad = (b[o + 2] >> 1) & 1
+    flen = (144 if mpeg1 else 72) * br // sr + pad
+    return flen, (1152 if mpeg1 else 576), sr, mpeg1, not (b[o + 1] & 1)
+
+
+def _mp3_skip_id3(b, o):
+    if b[o:o + 3] == b"ID3" and o + 10 <= len(b):
+        sz = ((b[o + 6] & 127) << 21) | ((b[o + 7] & 127) << 14) | \
+             ((b[o + 8] & 127) << 7) | (b[o + 9] & 127)
+        return o + 10 + sz + (10 if b[o + 5] & 0x10 else 0)
+    return o
+
+
+def _mp3_restart_times(path, mdb_min=None, cluster_s=None):
+    """Times (s) of MP3 encoder-restart frames: main_data_begin == 0 right
+    after a frame whose main_data_begin >= mdb_min, clustered so restarts
+    closer than cluster_s count once. Byte-level header walk, no decode.
+    Returns (times, duration_s), or ([], 0.0) for a file that is not a clean
+    Layer III stream (not MP3, unreadable, or > 5 % unparsable bytes)."""
+    mdb_min = MP3_RESTART_MDB_MIN if mdb_min is None else mdb_min
+    cluster_s = MP3_RESTART_CLUSTER_S if cluster_s is None else cluster_s
+    try:
+        with open(path, "rb") as f:
+            b = f.read()
+    except (OSError, TypeError):
+        return [], 0.0
+    n = len(b)
+    o = _mp3_skip_id3(b, 0)
+    t = 0.0
+    junk = 0
+    frames = 0
+    prev_mdb = None
+    out = []
+    while o + 4 <= n:
+        h = _mp3_frame_header(b, o)
+        # A header counts only when the next frame also syncs (or the file
+        # ends), so random 0xFFE bytes in other containers do not parse.
+        if h is not None and o + h[0] + 4 <= n and _mp3_frame_header(b, o + h[0]) is None \
+                and b[o + h[0]:o + h[0] + 3] not in (b"TAG", b"ID3"):
+            h = None
+        if h is None:
+            if b[o:o + 3] == b"ID3":
+                o2 = _mp3_skip_id3(b, o)
+                if o2 > o:
+                    o = o2
+                    continue
+            if b[o:o + 3] == b"TAG" and n - o == 128:
+                break
+            o += 1
+            junk += 1
+            continue
+        flen, spf, sr, mpeg1, crc = h
+        p = o + 4 + (2 if crc else 0)
+        if p + 2 > n or flen <= 0:
+            break
+        mdb = ((b[p] << 1) | (b[p + 1] >> 7)) if mpeg1 else b[p]
+        if mdb == 0 and prev_mdb is not None and prev_mdb >= mdb_min:
+            if not out or t - out[-1] > cluster_s:
+                out.append(round(t, 3))
+        prev_mdb = mdb
+        frames += 1
+        t += spf / sr
+        o += flen
+    if frames < 100 or junk > 0.05 * n:
+        return [], 0.0
+    return out, t
+
+
+def _mp3_splice_snap_edges(blocks, mp3_path, restarts=None, duration=None):
+    """See MP3_SPLICE_SNAP. blocks: sorted (start, end, label...) tuples.
+    Never crosses a neighbouring block (0.5 s margin), never leaves a block
+    shorter than 5 s, never moves an edge by less than MINMOVE or more than
+    MAXMOVE. Unparsable / non-MP3 input or a dense file is a no-op."""
+    if not blocks:
+        return blocks
+    max_per_h = _env_float("PAD_MP3_SPLICE_MAX_PER_H", 15.0)
+    iou_min = _env_float("PAD_MP3_SPLICE_IOU", 0.5)
+    seg_min = _env_float("PAD_MP3_SPLICE_SEG_MIN", 10.0)
+    seg_max = _env_float("PAD_MP3_SPLICE_SEG_MAX", 300.0)
+    max_move = _env_float("PAD_MP3_SPLICE_MAXMOVE", 120.0)
+    min_move = _env_float("PAD_MP3_SPLICE_MINMOVE", 1.0)
+    single_w = _env_float("PAD_MP3_SPLICE_SINGLE_W", 0.0)
+    if restarts is None:
+        restarts, duration = _mp3_restart_times(mp3_path)
+    if not restarts or not duration:
+        log("  mp3-splice: no restart frames (or not a clean MP3); skipped")
+        return blocks
+    rate = len(restarts) / duration * 3600.0
+    if rate > max_per_h:
+        log(f"  mp3-splice: {len(restarts)} restarts ({rate:.1f}/h > {max_per_h:g}/h); skipped")
+        return blocks
+    R = sorted(restarts)
+    src = sorted(blocks)
+    out = []
+    for k, blk in enumerate(src):
+        s, e = float(blk[0]), float(blk[1])
+        lo = out[-1][1] + 0.5 if out else 0.0
+        hi = float(src[k + 1][0]) - 0.5 if k + 1 < len(src) else float("inf")
+        ns, ne = s, e
+        best = None
+        for ra, rb in zip(R, R[1:]):
+            if not (seg_min <= rb - ra <= seg_max):
+                continue
+            inter = max(0.0, min(e, rb) - max(s, ra))
+            union = max(e, rb) - min(s, ra)
+            iou = inter / union if union > 0 else 0.0
+            if iou >= iou_min and (best is None or iou > best[0]):
+                best = (iou, ra, rb)
+        if best is not None:
+            _, ra, rb = best
+            if min_move <= abs(ra - s) <= max_move and ra >= lo:
+                ns = ra
+            if min_move <= abs(rb - e) <= max_move and rb <= hi:
+                ne = rb
+            if ne - ns < 5.0:
+                ns, ne = s, e
+            elif (ns, ne) != (s, e):
+                log(f"  mp3-splice: {s:.1f}-{e:.1f} -> {ns:.1f}-{ne:.1f} "
+                    f"(segment {ra:.1f}-{rb:.1f}, IoU {best[0]:.2f})")
+        elif single_w and single_w > 0:
+            for side in (0, 1):
+                tcur = ns if side == 0 else ne
+                j = bisect.bisect_left(R, tcur)
+                near = [R[x] for x in (j - 1, j)
+                        if 0 <= x < len(R) and abs(R[x] - tcur) <= single_w]
+                if not near:
+                    continue
+                r = min(near, key=lambda v: abs(v - tcur))
+                if abs(r - tcur) < min_move or abs(r - tcur) > max_move:
+                    continue
+                if side == 0 and lo <= r <= ne - 5.0:
+                    log(f"  mp3-splice: start {ns:.1f} -> {r:.1f} (single restart)")
+                    ns = r
+                elif side == 1 and ns + 5.0 <= r <= hi:
+                    log(f"  mp3-splice: end {ne:.1f} -> {r:.1f} (single restart)")
+                    ne = r
+        out.append((ns, ne) + tuple(blk[2:]))
+    return out
+
+
 def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
                      own_domains=None, candidates_out=None, own_identity=None,
                      audio_duration=None):
@@ -4137,6 +4313,11 @@ def detect_ad_blocks(words, sponsors, silences, mp3_path=None, chapters=None,
             tag="post-grow refine end")
     blocks = _extend_edge_through_leading_gap(sorted(blocks), words, nw)
     blocks = _snap_block_edges(words, nw, silences, sorted(blocks), sponsors)
+    # MP3 splice snap (Experiment 25, flag off by default). Runs after the
+    # last pause/sentence snap on purpose: a restart frame is the splice
+    # itself, so the edge is not re-snapped to a word gap afterwards.
+    if MP3_SPLICE_SNAP and mp3_path and blocks:
+        blocks = _mp3_splice_snap_edges(sorted(blocks), mp3_path)
     # Sound-change edge snap / start trim and pod merge (Experiments 17, 20;
     # flags off by default). Run before the bumper anchor and the final floor
     # re-check so the repeat-anchor edges win and the floor covers moved edges.
